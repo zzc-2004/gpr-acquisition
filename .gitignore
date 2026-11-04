@@ -1,0 +1,44 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# ---- PyInstaller ----
+build/
+dist/
+*.spec
+
+# ---- 运行时产物 / 用户数据 ----
+settings.json
+calibration.json
+materials/
+*.bin
+output.txt
+*.log
+
+# ---- 厂商私有文件（绝不要提交）----
+vendor/*.dll
+vendor/*.ini
+vendor/*.exe
+RadarObject.dll
+RadarParam.ini
+
+# ---- 编辑器 ----
+.vscode/
+.idea/
+*.swp
+
+# ---- 抓包产物 ----
+tools/capture_*/
+
+# ---- 日志 ----
+logs/
+
+# ---- 自检产物 ----
+selftest.txt
+
+# ---- 演示数据 ----
+demo_data/
+demo/

@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -54,6 +55,10 @@ class Base(unittest.TestCase):
         try:
             if self.app.state != g.STATE_IDLE:
                 self.app.on_finish()
+                until = time.monotonic() + 5
+                while self.app.state == g.STATE_STOPPING and time.monotonic() < until:
+                    self.root.update()
+                    time.sleep(.01)
         except Exception:
             pass
         g.RadarDLL = self._orig_radar
@@ -84,22 +89,27 @@ class Base(unittest.TestCase):
 class TestConnectFail(Base):
     mode = "connect_fail"
 
-    def test_enters_error(self):
-        self.app.on_start()
-        self.assertTrue(self.wait_state(g.STATE_ERROR, 8.0),
-                        "连不上时没有进入 ERROR（实际 %s）" % self.app.state)
-        self.app.on_finish()
-        self.assertEqual(self.app.state, g.STATE_IDLE, "结束不了")
+    def test_auto_recovery_after_connection_error(self):
+        with patch.object(g.messagebox, "showwarning") as warning:
+            self.app.on_start()
+            self.assertTrue(self.wait_state(g.STATE_IDLE, 8))
+            self.assertTrue(any("connect timeout" in e for e in self.errors))
+            warning.assert_called_once()
+            self.assertFalse(self.app.workers_busy)
+            self.assertEqual(os.listdir(self.app.var_dir.get()), [])
 
 
 class TestStartFail(Base):
     mode = "start_fail"
 
-    def test_enters_error(self):
-        self.app.on_start()
-        self.assertTrue(self.wait_state(g.STATE_ERROR, 8.0),
-                        "StartRadar 失败时没进入 ERROR（实际 %s）" % self.app.state)
-        self.app.on_finish()
+    def test_auto_recovery_after_driver_error(self):
+        with patch.object(g.messagebox, "showwarning") as warning:
+            self.app.on_start()
+            self.assertTrue(self.wait_state(g.STATE_IDLE, 8))
+            self.assertTrue(any("StartRadar" in e for e in self.errors))
+            warning.assert_called_once()
+            self.assertFalse(self.app.workers_busy)
+            self.assertEqual(os.listdir(self.app.var_dir.get()), [])
 
 
 class TestDisconnect(Base):
@@ -111,7 +121,7 @@ class TestDisconnect(Base):
         self.pump(1.0)          # 读 5 次后断流
         out = self.app.session.out_dir
         self.app.on_finish()
-        self.assertEqual(self.app.state, g.STATE_IDLE)
+        self.assertTrue(self.wait_state(g.STATE_IDLE, 5.0))
         # 断流不应导致崩溃；meta 必须存在
         with open(os.path.join(out, "meta.json"), encoding="utf-8") as f:
             meta = json.load(f)
@@ -132,8 +142,11 @@ class TestSlowReader(Base):
             t0 = time.time()
             self.app.on_finish()
             elapsed = time.time() - t0
-            self.assertLess(elapsed, 5.0,
+            self.assertLess(elapsed, 0.15,
                             "读阻塞时 on_finish 卡了 %.1f s" % elapsed)
+            self.assertEqual(self.app.state,g.STATE_STOPPING)
+            self.assertTrue(self.wait_state(g.STATE_IDLE, 6.0))
+            self.assertFalse(self.app.workers_busy)
             self.assertTrue(any("did not exit" in e for e in self.errors),
                             "没有报告线程未退出: %s" % self.errors)
         finally:

@@ -74,6 +74,10 @@ class TestPauseStopsWrites(unittest.TestCase):
         try:
             if self.app.state != g.STATE_IDLE:
                 self.app.on_finish()
+                until = time.monotonic() + 5
+                while self.app.state == g.STATE_STOPPING and time.monotonic() < until:
+                    self.root.update()
+                    time.sleep(.01)
         except Exception:
             pass
         g.RadarDLL = self._orig

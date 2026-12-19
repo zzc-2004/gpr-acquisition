@@ -46,3 +46,16 @@ demo/
 # ---- 标定时保存的铜板波形（本机实测数据，不入库）----
 calib_plate*.bin
 calib_plate.json
+
+# Local builds, measurements, exports and app recycle bin
+/app/
+/sample/
+.gpr-recycle/
+meta.json
+track.csv
+radar_index.csv
+encoder_raw.csv
+*.segy
+*.sgy
+*.bak
+analyze_out.txt

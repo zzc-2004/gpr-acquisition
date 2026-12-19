@@ -1,158 +1,109 @@
-# GPR 采集助手 · GPR Acquisition Assistant
+# <img src="docs/images/app_icon.png" alt="" width="36" align="absmiddle"> GPR 采集助手 / GPR Acquisition Assistant
 
-> 探地雷达 + 测距轮的实时采集与快速分析工具
-> Real-time acquisition and quick analysis for ground-penetrating radar with a survey wheel
+[下载 Windows 版 / Download](https://github.com/zzc-2004/gpr-acquisition/releases/download/v2.1.1/GPR-Acquisition-Assistant-v2.1.1-win64.zip)　[中文手册](docs/manual_zh.md)　[English UI](docs/images/live_en.png)　[更新记录 / Changelog](CHANGELOG.md)
 
-**v1.2.0** · Windows 10/11 x64 · MIT
+**v2.1.1**　Windows 10 / 11 x64　[MIT](LICENSE)
 
----
+沿测线推车时，在同一个窗口查看双通道雷达剖面、测距轮里程和行进速度。采集结束后，可以直接分析项目、读取 Excel 表格，或将各通道导出为 SEG-Y。
 
-## 这是什么 / What is it
+Record two ground-penetrating radar channels and track distance with a survey wheel. Review live B-scans, estimate relative permittivity from a calibrated reflection, analyse spreadsheets and export each channel as SEG-Y.
 
-把一台自研探地雷达变成"开箱能采、能看、能存、能算"的采集系统。
+![深色模式下的模拟双通道雷达剖面 / Two simulated channels in the live B-scan view](docs/images/live_dark.png)
 
-**不止依赖厂商 DLL**：仓库内置纯 Python 采集后端，可以**不用厂商 DLL**
-直接和雷达通信（见 [`tools/pure_radar_client.py`](tools/pure_radar_client.py)
-与 [`docs/protocol_re_notes.md`](docs/protocol_re_notes.md)）。
+截图使用模拟数据。上图 CH0 的双曲线来自模拟的管状目标。两个通道显示不同的时间范围。
 
-A ready-to-use acquisition system for a lab-built ground-penetrating radar:
-acquire, visualise, record and analyse — without the vendor's software.
+All screenshots use synthetic data. The hyperbola on CH0 comes from a simulated pipe. Each channel has its own time window.
 
-**No vendor DLL required**: the repo includes a built-in pure-Python acquisition
-backend that talks to the radar **without the vendor DLL**.
+## 无设备体验 / Try it offline
 
----
+**免安装版**　解压完整的 Windows 压缩包，保留同目录下的 `_internal`。双击 `GPR采集助手.exe` 启动。在解压目录的 PowerShell 中运行 `.\GPR采集助手.exe --offline` 可关闭设备检测和采集。
 
-## 界面截图 / Screenshots
+**Windows download**　Extract the entire archive and keep `_internal` beside the executable. Run `.\GPR采集助手.exe --offline` in PowerShell to skip hardware checks and disable acquisition. No separate Python installation is required.
 
-**主界面 · 中文界面 / Chinese UI** — 实时 B-scan、双通道、距离/时间/状态栏，标定 / 分析 / 导出入口。
+[下载双通道模拟数据 / Download the synthetic survey](https://github.com/zzc-2004/gpr-acquisition/releases/download/v2.1.1/GPR-v2.1.1-demo.zip)　解压后，在「分析计算」中选择 `sample` 文件夹即可复现下图。Extract the ZIP and open the sample folder in Analysis.
 
-![GPR 采集助手主界面](docs/images/main_window.png)
+**源码版 / From source**　使用带 Tk 的 64 位 Python 3.10+，在项目根目录运行以下命令。测试环境使用 Python 3.12。
 
-**Main window · English UI**
-
-![GPR Acquisition Assistant main window](docs/images/main_window_en.png)
-
-**分析结果 / Analysis result** — 介电常数、层厚、材料参数、孔隙率与密度估算。
-
-![分析结果](docs/images/analysis_result.png)
-
-**桌面图标 / Desktop icon**
-
-<img src="docs/images/app_icon.png" width="108" alt="GPR 采集助手桌面图标">
-
----
-
-## 功能 / Features
-
-| 中文 | English |
-|---|---|
-| 实时采集双通道雷达数据，约 96 道/秒 | Real-time dual-channel acquisition at ~96 traces/s |
-| 滚动 B-scan 显示，多通道上下分屏 | Live B-scan, channels stacked automatically |
-| 接入测距轮编码器，实时里程与速度 | Survey-wheel encoder: live distance and speed |
-| 开始 / 暂停 / 继续 / 完成，分段记录 | Start / pause / resume / finish with segment tracking |
-| 铜板标定（预热 30 s + 记录 60 s） | Copper-plate calibration (30 s warm-up + 60 s record) |
-| RA 法算介电常数，CRIM 估孔隙率与密度 | RA method for εr; CRIM for porosity and density |
-| 表面反射窗自动判断，也可手动指定 | Automatic (or manual) surface-reflection window |
-| 导出 SEG-Y，可直接进 ReflexW / RADAN / GPRPy | SEG-Y export for ReflexW / RADAN / GPRPy |
-| 断流自动重连 | Automatic reconnection on data stall |
-| 中英双语界面 | Chinese / English interface |
-| 不联网，全程离线 | Fully offline |
-| **可不用厂商 DLL，用内置纯 Python 后端采集** | **Can acquire without the vendor DLL (built-in pure-Python backend)** |
-| 后端可切换：`radar_backend = dll` / `pure` | Switchable back-end: `radar_backend = dll` / `pure` |
-
----
-
-## 两种雷达后端 / Two radar back-ends
-
-| 后端 | 需要厂商 DLL | 说明 |
-|---|---|---|
-| `dll`（默认） | 是 | 走 `RadarObject.dll`，与厂商软件行为完全一致 |
-| `pure` | **否** | 内置纯 Python 采集后端，无需 DLL，可跨平台 |
-
-切换方式（`settings.json`）：
-
-```json
-{ "radar_backend": "pure" }
-```
-
-> `pure` 后端已能正常采集（真机实测 93.8 帧/秒/通道、零丢帧），
-> 但与 DLL 的数据内容尚有差异（幅度），所以**默认仍用 `dll`**。
-> 适合没有 DLL、或需要移植到 Linux / ARM 的场景。
-
-Back-end switch:
-
-```json
-{ "radar_backend": "dll" }    // default, uses the vendor DLL
-{ "radar_backend": "pure" }   // no DLL required
-```
-
----
-
-## 快速开始 / Quick Start
-
-```bash
-pip install -r requirements.txt
-python gpr_viewer.py --selftest     # 先自检 / self-check first
-python gpr_viewer.py                # 启动 / run
-```
-
-打包免安装版 / Build a standalone exe:
+Run these commands from the source directory with 64-bit Python 3.10+ and Tk. The example generates 600 traces per channel in a new `sample` folder.
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File build.ps1
+python -m pip install -r requirements.txt
+python tools/make_demo_data.py --out ./sample --traces 600 --eps 5.0
+python gpr_viewer.py --analyze ./sample --channel 0
+python gpr_viewer.py --offline
 ```
 
----
+打开「分析计算 → 选择项目」，选中 `sample`。这次示例的输入为 εr = 5.0，CH0 估计值为 5.077。分析时先读取该通道的铜板标定，再从峰值窗口中提取路面振幅。可在右上方更改材料或通道。
 
-## 环境要求 / Requirements
+Open **Analysis → Select project** and choose `sample`. In the run below, CH0 returned εr = 5.077 for a simulated value of 5.0. The toolbar lets you select a material and channel.
 
-| 中文 | English |
-|---|---|
-| Windows 10 / 11，**64 位** | Windows 10 / 11, **64-bit** |
-| Python 3.8 – 3.12（仅源码运行需要） | Python 3.8 – 3.12 (source only) |
-| numpy / Pillow / pyserial | numpy / Pillow / pyserial |
-| 雷达驱动 `RadarObject.dll`（需自备） | Vendor `RadarObject.dll` (bring your own) |
+![CH0 的振幅、介电常数与波速 / Channel 0 amplitude, permittivity and velocity](docs/images/analysis_result.png)
 
----
+## 采集一条测线 / Record a survey
 
-## 没有雷达也能试 / Try without hardware
+| 步骤 | 操作 | English |
+|---|---|---|
+| [设备检查](docs/images/devices.png) | 空闲时检查雷达网络和编码器串口。采集时看实际数据流。 | Check network and serial port availability. During recording, monitor the live data stream. |
+| [铜板标定](docs/images/main_window.png) | 一块铜板放在天线下方，四周各放一块。保持静止，预热 30 秒后记录 65 秒。 | Centre one plate under the antenna and place four around it. Keep still for the 30 s warm-up and 65 s recording. |
+| [实时采集](docs/images/live_dark.png) | 移走铜板，点「开始采集」。收到首批数据后建项目，显示采集中再推车。暂停时剖面继续刷新，点击「完成」后后台关闭设备。 | Remove the plates, click Start and wait for Recording before moving. Pause keeps the display live. Finish releases the devices in the background. |
+| [数据导出](docs/images/export.png) | 选择含 `meta.json` 和通道文件的项目，点「导出 SEG-Y」。重名文件会保留。 | Choose a project with metadata and channel data. Export produces one file per channel and preserves earlier exports. |
 
-```bash
-cd tools
-python make_demo_data.py --out D:/demo --traces 1200 --eps 6.0
+点击「开始采集」会先检查雷达网络。未检测到信号时，检查供电、网线、地址和网络是否允许 ping。检测和连接过程中均可取消。编码器缺失时仍可按时间采集。
+
+Start checks radar reachability. If it reports no signal, check power, cabling, the configured address and whether the network allows ping. You can cancel while checking or connecting. Time-based recording works without an encoder.
+
+[查看英文标定界面 / Calibration in English](docs/images/main_window_en.png)
+
+## 管理项目 / Manage projects
+
+把文件或文件夹拖入「数据存储」根目录可复制为新项目。单击项目后可以继续补充文件。按 F2 重命名会同步改变磁盘目录。将项目拖到侧栏的「分析计算」或「数据导出」即可继续处理。
+
+Drop files or folders into **Library** to copy them into new projects. Open a project to add files. F2 renames its folder on disk. Drag a project to **Analysis** or **Export** in the sidebar.
+
+![数据存储中的项目与更多操作 / Project folders and More actions](docs/images/library_dark.png)
+
+在「更多操作」中删除项目或文件，确认后可从页面顶部的「回收站」还原。每个数据目录有自己的 `.gpr-recycle` 文件夹，仍会占用磁盘空间。还原遇到同名文件时，先改名再试。
+
+Choose **More actions → Delete** and confirm. Restore an item from **Recycle bin** at the top of the page. Each library keeps deleted items in `.gpr-recycle` on disk. Restore stops if the original name is taken.
+
+## 表格分析 / Spreadsheets
+
+支持 XLS、XLSX、XLSM、CSV 和 TSV。首行可以是标题、表头或数据。推荐列名为「振幅」和「铜板参考」，也可用 `A` 和 `A_cu`。自动识别不清时，在预览中指定列或输入与该批数据对应的固定参考值。程序使用已保存的公式结果。
+
+For XLS, XLSX, XLSM, CSV and TSV, label the amplitude and copper reference columns `A` and `A_cu`. Headerless tables retain the first data row. Map ambiguous columns manually or provide a matching fixed reference. Recalculate formulas and save the workbook before importing.
+
+## 两种采集后端 / Radar back-ends
+
+| `settings.json` | 中文 | English |
+|---|---|---|
+| `"radar_backend": "dll"` | 默认。自备 `RadarObject.dll` 和 `RadarParam.ini`，详见[驱动说明](vendor/README.md)。 | Default. The owner supplies the vendor library and settings file. |
+| `"radar_backend": "pure"` | 适用于本项目[协议](docs/protocol_re_notes.md)兼容的雷达，无需厂商 DLL。 | Built-in [Python client](https://github.com/zzc-2004/gpr-acquisition/blob/v2.1.1/gprlib/radar_client.py) for compatible devices. No vendor DLL required. |
+
+关闭程序后，在现有 `settings.json` 中修改该字段并重启。不同后端的振幅可能有差异，切换后应重新标定。同一台雷达只用一个程序连接。
+
+Close the app before editing the field. Restart and recalibrate after switching back-ends because measured amplitudes can differ. Connect one client at a time.
+
+## 运行环境细节 / Checks and build
+
+`python gpr_viewer.py --selftest` 或 `.\GPR采集助手.exe --selftest` 会生成 `selftest.txt`。公开包不含厂商文件，仅缺这两项时显示 11/13、退出码为 1，仍可离线分析。自检不连接实机。
+
+The self-test checks dependencies, simulated acquisition and file presence. A clean public package passes 11 of the 13 checks and returns exit code 1 because it omits the two vendor files. It does not test a physical radar.
+
+用 PowerShell 7 从源码构建。选择尚不存在的工作和输出目录。仅在本机需要驱动时追加 `-Dll .\vendor`。运行测试请使用独立副本，避免覆盖自己的标定和材料文件。
+
+Use PowerShell 7 and PyInstaller 6. Choose new work and output directories. Add `-Dll .\vendor` only for a private build with your own driver. Run the test suite in a separate copy of the project.
+
+```powershell
+python -m pip install -r requirements.txt "pyinstaller>=6,<7"
+.\build.ps1 -Python (Get-Command python).Source -Out .\app -Work .\build
+python -m unittest discover -s tests
 ```
 
-生成带**已知真值**的演示数据，可以直接试「分析」和「导出」。
-Generates synthetic data with a **known ground truth** so you can try
-Analysis and Export right away.
+## 重要声明 / Important notice
 
----
+- **SEG-Y 时间轴**　保留旧版采样间隔字段。示例中的 6 和 20 是按皮秒取整的数值，旧文本头标注为 ns。导入其他软件后请用 `meta.json` 的通道时窗除以采样点数核对时间轴。[单位说明](docs/manual_zh.md#导出-seg-y)
+- **SEG-Y timing**　The legacy header labels the interval as ns, but the default numbers represent rounded picoseconds. Set the import interval from the channel’s `time_window_ns / scan_len` in nanoseconds.
+- 本项目独立开发。介电常数、孔隙率与密度估计需通过钻芯等独立方法复核。厂商文件不在本项目许可范围内。
+- This is an independent project. Validate estimates against independent measurements such as core samples. The project license excludes vendor files.
 
-## 重要声明 / Important Notice
-
-| 中文 | English |
-|---|---|
-| 本项目**不包含、不分发** `RadarObject.dll` 与 `RadarParam.ini` | This project does **not** ship `RadarObject.dll` or `RadarParam.ini` |
-| 请从你购买的雷达随机软件中获取，放到 `vendor/` 目录 | Obtain them from your own radar software and put them in `vendor/` |
-| 与任何雷达厂商无隶属关系 | Not affiliated with any radar manufacturer |
-| 测量结果需经钻芯等独立手段校核 | Results must be verified independently (e.g. coring) |
-
-详见 / See [NOTICE.md](NOTICE.md)
-
----
-
-## 文档 / Documentation
-
-| 中文 | English |
-|---|---|
-| [详细手册](docs/manual_zh.md) | Detailed manual (in Chinese) |
-| [接口兼容说明](docs/protocol_re_notes.md) | Driver interface notes |
-| [变更记录](CHANGELOG.md) | Changelog |
-
----
-
-## 许可证 / License
-
-代码 MIT（见 [LICENSE](LICENSE)）；厂商 DLL 不在此许可范围内。
-Code is MIT (see [LICENSE](LICENSE)); the vendor DLL is not covered.
+[接口说明 / Protocol](docs/protocol_re_notes.md)　[声明 / Notice](NOTICE.md)　[第三方组件 / Third-party notices](docs/third_party.md)　[许可 / License](LICENSE)

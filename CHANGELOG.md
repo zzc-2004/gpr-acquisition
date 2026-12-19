@@ -1,5 +1,35 @@
 # 变更记录
 
+## v2.1.1  2026-12-19
+
+- 拖动 Windows 窗口边框时同步更新布局，复用铜板示意图，松开后再生成清晰图像。
+- 点击「开始采集」先检查雷达网络。未检测到信号会弹窗，收到首批雷达数据后才创建项目。
+- 检测或连接时可以取消。点击「完成」后在后台释放设备。厂商驱动在独立进程中运行，超时后回收该进程。
+- 在「更多操作」中删除项目、文件夹和文件。经确认后移入软件回收站，可还原到原位置。
+
+Window resizing now updates the layout during Windows border drags. Acquisition checks radar reachability, waits for data before creating the project and releases devices asynchronously. A separate process handles vendor calls. Library items can be moved to the in-app recycle bin and restored.
+
+## v2.1.0  2026-12-19
+
+- 调整明暗两套界面，深色采用中性灰。主题、语言和帮助移到左下角。
+- 图标悬停时显示功能和可用的快捷键。存储网格只显示当前项目的重命名和更多操作。
+- 标定页用示意图说明铜板位置，记录按通道对齐。采集页将数值与单位放在一起。
+- 在分析页工具栏查看和设置材料参数。最小窗口也能看到振幅曲线。
+- 调整窗口大小时复用画布对象和通道灰度图，停止拖动后再细化绘图。采集线程、原始数据格式和分析公式保持不变。
+
+The workspace now has neutral themes, hover help, a calibration diagram and per-channel records. Resizing reuses canvas items and radar images. Measurement and file formats are unchanged.
+
+## v2.0.0 · 2026-12-19
+
+- 将标定、采集、设备检查、存储、计算、导出分为六个页面。支持浅色和深色主题，保留中英切换。
+- 增加铜板摆放图、分阶段进度、双通道剖面和设备状态。空闲时自动检测雷达网络和编码器串口，采集期间监视数据中断。
+- 支持从资源管理器拖入文件或文件夹、查看和搜索项目、补充文件、重命名，以及将项目拖至分析或导出入口。
+- 表格支持 XLS、XLSX、XLSM、CSV、TSV。新增 openpyxl 和 xlrd 读取 Excel，支持无表头数据、手动选列及固定铜板参考。分析优先使用采集项目自己的标定。
+- 实时显示排除帧头和尾部填充。沿用原包格式、分析公式、雷达协议和 SEG-Y 导出约定。
+- 增加 --offline 模式。调整编码器重连、任务互斥、标定保存失败和关闭流程。构建写入新目录，公开发布包不含厂商驱动和个人配置。
+
+Six workflow pages, two themes, disk-backed projects, drag-and-drop, spreadsheet analysis, passive device checks and offline mode. Existing raw data and SEG-Y formats are preserved.
+
 ## v1.2.0
 
 ### 内置纯 Python 采集后端

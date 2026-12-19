@@ -1,100 +1,72 @@
-﻿# GPR采集助手 一键打包（开源版，路径自适应）
-#
-# 用法:  powershell -ExecutionPolicy Bypass -File build.ps1
-#
-# 前置:
-#   1. 安装 Python 3.9-3.12 并装依赖:  pip install -r requirements.txt pyinstaller
-#   2. vendor\ 目录下放好 RadarObject.dll / RadarParam.ini / gpr_icon.ico
-#
-# 注意:
-#   PyInstaller 的增量构建在"只换图标"时不会重打包 EXE，
-#   会导致 exe 里仍是旧图标。所以这里每次都清 build/dist。
-
+﻿# GPR 采集助手 Win64。默认不含雷达驱动；只有本机使用才传 -Dll。
+# .\build.ps1 -Python C:\Python312\python.exe -Out .\app -Work .\build
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory=$true)][string]$Python,
+    [Parameter(Mandatory=$true)][string]$Out,
+    [Parameter(Mandatory=$true)][string]$Work,
+    [string]$Dll
+)
 $ErrorActionPreference = 'Stop'
-$SRC  = $PSScriptRoot
-$VEN  = Join-Path $SRC 'vendor'
-$NAME = 'GPR采集助手'
-
-# ---------------- 找一个"真的能用"的 Python ----------------
-# 坑: Windows 上 `python` 可能指向 %LOCALAPPDATA%\Microsoft\WindowsApps\python.exe
-#     这是微软商店的占位符，执行时要么弹商店要么直接失败。
-#     所以这里逐个候选验证: 能不能 import PyInstaller。
-$cands = @()
-if ($env:PYTHON) { $cands += ,@($env:PYTHON) }
-foreach ($c in @('py', 'python', 'python3')) {
-    $cmd = Get-Command $c -ErrorAction SilentlyContinue
-    if ($cmd) {
-        if ($c -eq 'py') { $cands += ,@($cmd.Source, '-3') }
-        else             { $cands += ,@($cmd.Source) }
-    }
+$AppName = 'GPR采集助手'
+$Entry = Join-Path $PSScriptRoot 'gpr_viewer.py'
+$Out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out).TrimEnd('\')
+$Work = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Work).TrimEnd('\')
+if ($Out -eq $Work -or $Work.StartsWith(($Out + '\'), [StringComparison]::OrdinalIgnoreCase)) {
+    throw '构建工作区不能与输出目录重合或位于输出目录内。'
+}
+foreach ($path in @($Out, $Work)) {
+    if (Test-Path -LiteralPath $path) { throw "目录已存在，请另选新路径：$path" }
 }
 
-$PY = $null
-$PYARGS = @()
-foreach ($c in $cands) {
-    $exe = $c[0]
-    $pre = @()
-    if ($c.Count -gt 1) { $pre = $c[1..($c.Count - 1)] }
-    try {
-        $ver = & $exe @pre '-c' 'import sys,PyInstaller;print(sys.version.split()[0])' 2>$null
-        if ($LASTEXITCODE -eq 0 -and $ver) {
-            $PY = $exe; $PYARGS = $pre
-            Write-Host ("Python: " + $exe + " " + ($pre -join ' ') + "  (ver " + $ver + ")")
-            break
-        }
-    } catch { }
+# 开发目录把图标放在根目录，开源源码包放在 vendor 下。
+$Icons = $PSScriptRoot
+if (-not (Test-Path -LiteralPath (Join-Path $Icons 'gpr_icon.ico'))) {
+    $Icons = Join-Path $PSScriptRoot 'vendor'
+}
+$Ico = Join-Path $Icons 'gpr_icon.ico'
+$Png = Join-Path $Icons 'gpr_icon.png'
+$Drivers = @()
+if ($Dll) {
+    $DriverDir = (Resolve-Path -LiteralPath $Dll).ProviderPath
+    $Drivers = @((Join-Path $DriverDir 'RadarObject.dll'), (Join-Path $DriverDir 'RadarParam.ini'))
+}
+foreach ($path in (@($Entry, $Ico, $Png) + $Drivers)) {
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "缺少文件：$path" }
 }
 
-if (-not $PY) {
-    Write-Host ''
-    Write-Host '找不到可用的 Python（或没装 PyInstaller）。' -ForegroundColor Red
-    Write-Host '请先执行:'
-    Write-Host '    pip install -r requirements.txt pyinstaller'
-    Write-Host '若系统里 python 指向微软商店占位符，请安装官方 Python，或设置环境变量 PYTHON 指向 python.exe。'
-    exit 1
+& $Python -B -c 'import sys, tkinter, numpy, PIL, serial, openpyxl, xlrd, PyInstaller; sys.exit(0 if sys.maxsize > 2**32 else 1)'
+if ($LASTEXITCODE -ne 0) { throw '请使用 64 位 Python 并安装 requirements.txt 中的依赖和 PyInstaller。' }
+
+# 全新工作区，保留旧版本、现场配置和正在采集的进程。
+New-Item -ItemType Directory -Path $Work | Out-Null
+$Dist = Join-Path $Work 'dist'
+$BuildArgs = @(
+    '-B', '-m', 'PyInstaller', '--windowed', '--onedir', '--noupx',
+    '--name', $AppName, '--icon', $Ico,
+    '--distpath', $Dist, '--workpath', (Join-Path $Work 'cache'), '--specpath', $Work,
+    '--add-data', ($Ico + ';.'), '--add-data', ($Png + ';.'),
+    '--hidden-import', 'openpyxl', '--hidden-import', 'xlrd', '--hidden-import', 'serial.tools.list_ports'
+)
+foreach ($name in @('PyQt5', 'PyQt6', 'PySide2', 'PySide6', 'matplotlib', 'scipy', 'pandas')) {
+    $BuildArgs += @('--exclude-module', $name)
 }
+& $Python @BuildArgs $Entry
+if ($LASTEXITCODE -ne 0) { throw "PyInstaller 构建失败，退出码 $LASTEXITCODE" }
 
-# ---------------- 检查素材 ----------------
-$dll = Join-Path $VEN 'RadarObject.dll'
-$ini = Join-Path $VEN 'RadarParam.ini'
-$ico = Join-Path $VEN 'gpr_icon.ico'
-if (-not (Test-Path $dll)) { Write-Host '警告: vendor\RadarObject.dll 不存在，产出的 exe 无法连接雷达。' -ForegroundColor Yellow }
-if (-not (Test-Path $ini)) { Write-Host '警告: vendor\RadarParam.ini 不存在，雷达参数将缺失。' -ForegroundColor Yellow }
-if (-not (Test-Path $ico)) { Write-Host '提示: vendor\gpr_icon.ico 不存在，将使用默认图标。' -ForegroundColor Yellow }
-
-# ---------------- 清理 ----------------
-Write-Host '[1/4] 清理旧构建...'
-Remove-Item (Join-Path $SRC 'build') -Recurse -Force -ErrorAction SilentlyContinue
-Remove-Item (Join-Path $SRC 'dist')  -Recurse -Force -ErrorAction SilentlyContinue
-
-# ---------------- 组装参数 ----------------
-$pargs = @('-m', 'PyInstaller', '--noconfirm', '--clean', '--windowed',
-           '--name', $NAME,
-           '--distpath', (Join-Path $SRC 'dist'),
-           '--workpath', (Join-Path $SRC 'build'),
-           '--specpath', $SRC)
-if (Test-Path $ico) { $pargs += @('--icon', $ico) }
-foreach ($f in @($dll, $ini, $ico)) {
-    if (Test-Path $f) { $pargs += @('--add-data', ($f + ';.')) }
+$Built = Join-Path $Dist $AppName
+$Exe = Join-Path $Built ($AppName + '.exe')
+$Internal = Join-Path $Built '_internal'
+if (-not (Test-Path -LiteralPath $Exe -PathType Leaf) -or
+    -not (Test-Path -LiteralPath $Internal -PathType Container)) {
+    throw '构建结果不完整，请使用 PyInstaller 6。'
 }
-$pargs += (Join-Path $SRC 'gpr_viewer.py')
+$Unexpected = Get-ChildItem -LiteralPath $Built -Recurse -Force -File |
+    Where-Object { $_.Name -in @('RadarObject.dll', 'RadarParam.ini') }
+if ($Unexpected) { throw '发现意外收集的厂商文件，已停止输出。' }
 
-Write-Host '[2/4] PyInstaller 打包...'
-& $PY @PYARGS @pargs | Out-Null
-if ($LASTEXITCODE -ne 0) {
-    Write-Host '*** PyInstaller 返回失败 ***' -ForegroundColor Red
-    exit 1
-}
-
-$exe = Join-Path $SRC ('dist\' + $NAME + '\' + $NAME + '.exe')
-if (-not (Test-Path $exe)) {
-    Write-Host '*** 没有产出 exe ***' -ForegroundColor Red
-    exit 1
-}
-
-Write-Host '[3/4] 校验图标透明通道...'
-$verify = Join-Path $SRC 'verify_icon.py'
-if (Test-Path $verify) { & $PY @PYARGS $verify $exe } else { Write-Host '      (跳过: 没有 verify_icon.py)' }
-
-Write-Host '[4/4] 完成'
-Write-Host ('产物: ' + $exe + '  (' + [math]::Round((Get-Item $exe).Length/1MB,2) + ' MB)') -ForegroundColor Green
+# 显式指定的本机驱动最后再加入，避免 PyInstaller 自动追踪厂商依赖。
+foreach ($path in $Drivers) { Copy-Item -LiteralPath $path -Destination $Internal }
+New-Item -ItemType Directory -Path $Out | Out-Null
+Copy-Item -LiteralPath $Exe, $Internal -Destination $Out -Recurse
+Write-Host ('已生成 ' + (Join-Path $Out ($AppName + '.exe')))

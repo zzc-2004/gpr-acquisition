@@ -18,19 +18,20 @@ v3 修复（2026-11-04 代码审查）:
   P1-8 εr 不截断，越界显示无效原因；标定保存原始峰值
 """
 
-import os, sys, time, json, csv, threading, queue, re
+import os, sys, time, json, csv, threading, queue
 import ctypes
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont, ImageTk
+from PIL import ImageFont
 import tkinter as tk
 
 # ---------------- 核心层（可单元测试，见 gprlib/ 与 tests/） ----------------
 from gprlib import config as cfg
 from gprlib import analysis as _analysis
-from gprlib import segy as _segy
+
 from gprlib import logging_setup as logsetup
 from gprlib.i18n import T, set_lang
+from gprlib.dll_worker import IsolatedRadarDLL, RadarCancelled
 
 VERSION = cfg.APP_VERSION
 
@@ -83,7 +84,7 @@ def analyze_folder(folder, material, cal_override=None):
                                     peak=None, channel=ch,
                                     cal_override=cal_override)
 
-from tkinter import ttk, filedialog, messagebox
+from tkinter import ttk, filedialog as filedialog, messagebox
 
 # ---------------- 常量 ----------------
 SCAN_LEN = 2048
@@ -104,6 +105,7 @@ PEAK_LO, PEAK_HI = 120, 1200       # 表面反射搜索窗（未经本机验证�
 DEFAULT_DIR = os.path.join(os.path.expanduser("~"), "Desktop", "GPR_data")
 
 STATE_IDLE = "idle"
+STATE_CHECKING = "checking"
 STATE_CONNECTING = "connecting"
 STATE_RUNNING = "running"
 STATE_PAUSED = "paused"
@@ -155,7 +157,7 @@ def _apply_app_icon(root):
         bases = []
         if meipass:
             bases.append(meipass)
-        bases += [here, os.path.join(here, "_internal"), os.getcwd()]
+        bases += [here, os.path.join(here, "vendor"), os.path.join(here, "_internal"), os.getcwd()]
         log.append("frozen=%s meipass=%s here=%s" % (getattr(sys, "frozen", False), meipass, here))
 
         ico = png = None
@@ -225,15 +227,13 @@ DLL_PATH = os.path.join(RADAR_DIR, "RadarObject.dll")
 INI_PATH = os.path.join(RADAR_DIR, "RadarParam.ini")
 
 
-
-
 # ---------------- 雷达 DLL ----------------
 class RadarMissingError(RuntimeError):
     """找不到厂家 DLL 时抛出，消息面向最终用户"""
     pass
 
 
-class RadarDLL:
+class _VendorRadarDLL:
     def __init__(self):
         if not os.path.exists(DLL_PATH):
             raise RadarMissingError(
@@ -284,6 +284,11 @@ class RadarDLL:
         return bytes(self._buf[:whole]), whole // SCAN_BYTES
 
 
+def RadarDLL():
+    """让可能卡在底层驱动的调用与界面、写盘线程分离。"""
+    return IsolatedRadarDLL(_VendorRadarDLL)
+
+
 def make_radar():
     """按设置创建雷达后端
 
@@ -301,8 +306,10 @@ def make_radar():
 
 # ---------------- 会话 ----------------
 class Session:
-    def __init__(self, out_dir):
+    def __init__(self, out_dir, create_on_data=False):
         self.out_dir = out_dir
+        # 新采集在确实收到雷达数据后才创建目录。离线会话可以使用现有目录。
+        self.prepared = not create_on_data
         self.wall_start = time.time()
         self.mono_start = time.monotonic()
         self.recorded = 0.0
@@ -336,7 +343,8 @@ class Session:
 # ---------------- 雷达线程 ----------------
 class RadarWorker(threading.Thread):
     CONNECT_RETRIES = 40      # 测试可调小
-    JOIN_TIMEOUT = 10.0       # 停止时等待线程退出的上限
+    JOIN_TIMEOUT = 10.0       # 停止较慢时提示，界面始终不等待线程
+    FIRST_DATA_TIMEOUT = 4.0
     RECONNECT_AFTER = 5.0     # 首次多久没数据就尝试重连（0 = 关闭）
     RECONNECT_TRIES = 3       # 每次重连尝试几轮
     RECONNECT_MAX_WAIT = 60.0 # 退避上限
@@ -387,6 +395,10 @@ class RadarWorker(threading.Thread):
                     self.radar = make_radar()
                 except RadarMissingError as e:
                     raise RuntimeError(str(e))
+            if isinstance(self.radar, IsolatedRadarDLL):
+                self.radar.stop_event = self.stop_flag
+            if self.stop_flag.is_set():
+                return
             self.loadparams_ok = (self.radar.LoadParams() == 1)
             if not self.loadparams_ok:
                 try:
@@ -400,7 +412,8 @@ class RadarWorker(threading.Thread):
                 if self.stop_flag.is_set():
                     return
                 self.radar.OpenRadar()
-                time.sleep(1.0)
+                if self.stop_flag.wait(1.0):
+                    return
                 if self.radar.IsConnect() == 1:
                     ok = True
                     break
@@ -427,10 +440,23 @@ class RadarWorker(threading.Thread):
 
             if self.radar.StartRadar() != 1:
                 raise RuntimeError("StartRadar returned failure")
-            time.sleep(0.5)
+            if self.stop_flag.wait(0.5):
+                return
             if self.radar.IsWorking() != 1:
                 raise RuntimeError("radar not working")
 
+            # 仅网络可达或驱动返回成功，均不等于已收到道数据。
+            # 此时 session.recording 为 False，_pump 只缓存预览，与原连接阶段相同。
+            until = time.monotonic() + self.FIRST_DATA_TIMEOUT
+            while not self.stop_flag.is_set() and not self._pump():
+                if time.monotonic() >= until:
+                    raise RuntimeError("No radar frames after start")
+                self.stop_flag.wait(0.01)
+            if self.stop_flag.is_set():
+                return
+            if not self.session.prepared:
+                os.makedirs(self.session.out_dir, exist_ok=False)
+                self.session.prepared = True
             self.f0 = open(os.path.join(self.session.out_dir, "radar_ch0.bin"), "wb")
             self.f1 = open(os.path.join(self.session.out_dir, "radar_ch1.bin"), "wb")
             self.idx_file = open(os.path.join(self.session.out_dir, "radar_index.csv"),
@@ -475,6 +501,8 @@ class RadarWorker(threading.Thread):
                                           % self.reconnect_fails)
                         self.RECONNECT_AFTER = wait
                     idle_since = time.monotonic()
+        except RadarCancelled:
+            return
         except Exception as e:
             logsetup.get().exception("雷达线程异常")
             self.error = str(e)
@@ -543,10 +571,12 @@ class RadarWorker(threading.Thread):
                 return False
             try:
                 self.radar.OpenRadar()
-                time.sleep(1.0)
+                if self.stop_flag.wait(1.0):
+                    return False
                 if self.radar.IsConnect() == 1:
                     if self.radar.StartRadar() == 1:
-                        time.sleep(0.3)
+                        if self.stop_flag.wait(0.3):
+                            return False
                         if self.radar.IsWorking() == 1:
                             return True
             except Exception:
@@ -578,6 +608,11 @@ class RadarWorker(threading.Thread):
                 self.radar.CloseRadar()
         except Exception:
             log.warning("CloseRadar 失败", exc_info=True)
+        if isinstance(self.radar, IsolatedRadarDLL):
+            try:
+                self.radar.shutdown()
+            except Exception:
+                log.exception("回收驱动进程失败")
         for f in (self.f0, self.f1, self.idx_file):
             try:
                 if f:
@@ -739,13 +774,19 @@ class EncoderWorker(threading.Thread):
                 return
             ser = serial.Serial(PORT, BAUD, timeout=0.2)
             self.port_open = True
-            time.sleep(1.2)
+            if self.stop_flag.wait(1.2):
+                return
+            while not self.session.prepared:
+                if self.stop_flag.wait(0.05):
+                    return
             ser.reset_input_buffer()
 
             self.raw = open(os.path.join(self.session.out_dir, "encoder_raw.csv"),
-                            "w", newline="", encoding="utf-8")
+                            "a", newline="", encoding="utf-8")
             rw = csv.writer(self.raw)
-            rw.writerow(["t_wall_s", "t_rec_s", "raw_line"])
+            if self.raw.tell() == 0:
+                rw.writerow(["t_wall_s", "t_rec_s", "raw_line"])
+            self.error = None
 
             while not self.stop_flag.is_set():
                 line = ser.readline()
@@ -830,34 +871,13 @@ class EncoderWorker(threading.Thread):
 # ---------------- 设置 / 材料参数 / 分析 ----------------
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 class MaterialDialog(tk.Toplevel):
     """材料参数管理：列表 + 编辑 + 新增/删除/保存，选一个去分析"""
 
-    def __init__(self, master, materials, on_pick):
+    def __init__(self, master, materials, on_pick, selected):
         super().__init__(master)
         self.title(T("材料参数", "Material parameters"))
-        self.geometry("720x460")
+        self.geometry("%dx%d" % (round(810*master.winfo_fpixels("1i")/96), round(550*master.winfo_fpixels("1i")/96)))
         self.transient(master)
         self.grab_set()
         self.on_pick = on_pick
@@ -904,10 +924,15 @@ class MaterialDialog(tk.Toplevel):
         ttk.Button(btns, text=T("删除", "Delete"), command=self._delete).pack(side=tk.LEFT, padx=3)
         ttk.Button(btns, text=T("保存修改", "Save"), command=self._save).pack(side=tk.LEFT, padx=3)
         ttk.Button(btns, text=T("取消", "Cancel"), command=self.destroy).pack(side=tk.RIGHT, padx=3)
-        ttk.Button(btns, text=T("用此参数分析 ▶", "Analyze with this ▶"),
+        ttk.Button(btns, text=T("应用参数", "Apply"),
                    command=self._pick).pack(side=tk.RIGHT, padx=3)
 
         self._reload()
+        self.listbox.selection_clear(0, tk.END)
+        self.current = selected
+        for k, zh, en, default, unit in MATERIAL_FIELDS:
+            self.entries[k].set(selected.get(k, default) or "")
+        self.var_channel.set("CH%d" % selected.get("_channel", 0))
         self.wait_window(self)
 
     def _reload(self):
@@ -934,10 +959,12 @@ class MaterialDialog(tk.Toplevel):
         for k in ("eps_s", "Gmm", "Pb", "Gsb", "Gb", "eps_override"):
             if d.get(k):
                 try:
-                    float(d[k])
+                    value = float(d[k])
+                    if not np.isfinite(value) or (k in ("eps_s", "Gmm", "eps_override") and value <= 0):
+                        raise ValueError
                 except Exception:
-                    raise ValueError(T("字段 %s 不是数字: %s" % (k, d[k]),
-                                       "Field %s is not a number: %s" % (k, d[k])))
+                    raise ValueError(T("字段 %s 数值无效: %s" % (k, d[k]),
+                                       "Invalid value for %s: %s" % (k, d[k])))
         return d
 
     def _new(self):
@@ -1002,56 +1029,12 @@ class MaterialDialog(tk.Toplevel):
             return
         if self.current and self.current.get("_file"):
             d["_file"] = self.current["_file"]
-        try:
-            save_material(d)
-        except Exception:
-            pass
         # 把选择的通道带给分析流程（不写入材料文件）
         d["_channel"] = 1 if self.var_channel.get().endswith("1") else 0
         self.destroy()
         self.on_pick(d)
 
 
-class ResultDialog(tk.Toplevel):
-    def __init__(self, master, text, folder):
-        super().__init__(master)
-        self.title(T("分析结果", "Analysis result"))
-        self.geometry("760x520")
-        self.transient(master)
-        self.grab_set()
-        self.saved = False
-        self.text = text
-        self.folder = folder
-
-        body = ttk.Frame(self, padding=8)
-        body.pack(fill=tk.BOTH, expand=True)
-        txt = tk.Text(body, wrap=tk.WORD, font=("Consolas", 10))
-        txt.insert("1.0", text)
-        txt.config(state=tk.DISABLED)
-        txt.pack(fill=tk.BOTH, expand=True)
-
-        bar = ttk.Frame(self, padding=8)
-        bar.pack(fill=tk.X)
-        ttk.Button(bar, text=T("保存 output.txt", "Save output.txt"),
-                   command=self._save).pack(side=tk.RIGHT, padx=4)
-        ttk.Button(bar, text=T("取消", "Cancel"),
-                   command=self.destroy).pack(side=tk.RIGHT, padx=4)
-        self.wait_window(self)
-
-    def _save(self):
-        try:
-            path = os.path.join(self.folder, "output.txt")
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(self.text)
-            self.saved = True
-            messagebox.showinfo(T("已保存", "Saved"),
-                                T("结果已写入:\n%s" % path, "Result written to:\n%s" % path),
-                                parent=self)
-            self.destroy()
-        except Exception as e:
-            messagebox.showerror(T("保存失败", "Save failed"), str(e), parent=self)
-
-# ---------------- 主界面 ----------------
 class CalibrationDialog(tk.Toplevel):
     """标定进度窗口：阶段 + 进度条 + 成功/失败状态
 
@@ -1077,7 +1060,14 @@ class CalibrationDialog(tk.Toplevel):
         pad = ttk.Frame(self, padding=16)
         pad.pack(fill=tk.BOTH, expand=True)
 
-        self.lbl_state = ttk.Label(pad, font=("Microsoft YaHei UI", 14, "bold"))
+        from gprlib import artwork
+        self._theme = (artwork.DARK if ttk.Style().lookup(".", "background") == artwork.DARK["card"]
+                       else artwork.LIGHT)
+        self.spinner = tk.Canvas(pad, width=46, height=46,
+                                 bg=ttk.Style().lookup(".", "background"), highlightthickness=0)
+        self.spinner.pack(anchor="w", pady=(0, 12))
+        self._angle = 0
+        self.lbl_state = ttk.Label(pad, font=("Microsoft YaHei UI", 12, "bold"))
         self.lbl_state.pack(anchor="w", pady=(0, 6))
 
         self.lbl_phase = ttk.Label(pad, font=("Microsoft YaHei UI", 10))
@@ -1119,7 +1109,9 @@ class CalibrationDialog(tk.Toplevel):
             self.update_idletasks()
             w = max(560, self.winfo_reqwidth())
             h = max(340, self.winfo_reqheight() + 16)
-            self.geometry("%dx%d" % (w, h))
+            x = max(0, self.master.winfo_rootx()+(self.master.winfo_width()-w)//2)
+            y = max(0, self.master.winfo_rooty()+(self.master.winfo_height()-h)//2)
+            self.geometry("%dx%d+%d+%d" % (w,h,x,y))
         except Exception:
             pass
 
@@ -1130,6 +1122,12 @@ class CalibrationDialog(tk.Toplevel):
             self._tick = None
 
     def _drain(self):
+        if not self._done:
+            self.spinner.delete("all")
+            self._angle -= 23
+            self.spinner.create_oval(5,5,41,41,outline=self._theme["track"],width=4)
+            self.spinner.create_arc(5,5,41,41,style="arc",start=self._angle,extent=105,
+                                    outline=self._theme["text"],width=4)
         try:
             while True:
                 item = self._q.get_nowait()
@@ -1138,6 +1136,17 @@ class CalibrationDialog(tk.Toplevel):
             pass
         except Exception:
             pass
+        if self._done:
+            self.spinner.delete("all")
+            ok = float(self.bar["value"]) == 100
+            fg = self._theme["green"] if ok else self._theme["red"]
+            self.spinner.create_oval(4,4,42,42,outline=fg,width=3)
+            if ok:
+                self.spinner.create_line(13,23,21,31,34,16,fill=fg,width=3)
+            else:
+                self.spinner.create_line(15,15,31,31,fill=fg,width=3)
+                self.spinner.create_line(15,31,31,15,fill=fg,width=3)
+            return
         if not self._closed:
             try:
                 if self.winfo_exists():
@@ -1151,26 +1160,26 @@ class CalibrationDialog(tk.Toplevel):
             if self._done:
                 return
             _, phase, frac, detail = item
-            self.lbl_state.config(text="⏳ " + T("进行中", "IN PROGRESS"),
-                                  foreground="#0969da")
+            self.lbl_state.config(text=T("正在标定", "Calibrating"),
+                                  foreground=self._theme["text"])
             self.lbl_phase.config(text=phase)
             self.bar["value"] = max(0.0, min(100.0, frac * 100.0))
             self.lbl_detail.config(text=detail)
         elif kind == "ok":
             self._done = True
             self.bar["value"] = 100
-            self.lbl_phase.config(text=T("标定成功", "Calibration succeeded"))
-            self.lbl_state.config(text="✅ " + T("成功", "SUCCESS"),
-                                  foreground="#1a7f37")
+            self.lbl_phase.config(text="")
+            self.lbl_state.config(text=T("标定成功", "SUCCESS"),
+                                  foreground=self._theme["green"])
             self.lbl_detail.config(text=item[1])
             self.btn_close.config(state=tk.NORMAL)
             self.protocol("WM_DELETE_WINDOW", self._close)
             self._fit()
         elif kind == "fail":
             self._done = True
-            self.lbl_phase.config(text=T("标定失败", "Calibration failed"))
-            self.lbl_state.config(text="❌ " + T("失败", "FAILED"),
-                                  foreground="#b42318")
+            self.lbl_phase.config(text="")
+            self.lbl_state.config(text=T("标定失败", "FAILED"),
+                                  foreground=self._theme["red"])
             self.lbl_detail.config(text=item[1])
             self.btn_close.config(state=tk.NORMAL)
             self.protocol("WM_DELETE_WINDOW", self._close)
@@ -1194,11 +1203,23 @@ class CalibrationDialog(tk.Toplevel):
         self.destroy()
 
 
-class App:
+from gprlib.desk import Workbench
+
+
+class App(Workbench):
+    font_scan = staticmethod(get_font)
+    analyze_native = staticmethod(analyze_folder)
+
+    def choose_material(self):
+        MaterialDialog(self.root, load_materials(), self.use_material, self.material)
+
     def __init__(self, root):
         self.root = root
         self.lang = "zh"
         self._closing = False
+        self._exit_requested = False
+        self._start_error = None
+        self._ready_timer = None
         self.settings = load_settings()
         apply_settings(self.settings)
 
@@ -1223,7 +1244,6 @@ class App:
         self._spd = 0.0
         self._spd_t = time.time()
         self._spd_mm = 0.0
-        self._texts = []          # (widget, zh, en)
         self._uiq = queue.Queue()
         self._status_zh = ""
         self._status_en = ""
@@ -1254,6 +1274,7 @@ class App:
             self.status("提示：未安装 pyserial，只能用雷达（pip install pyserial 可启用编码器）",
                         "Note: pyserial not installed; radar only (pip install pyserial for encoder)")
         self.root.after(200, self.tick)
+        self.root.update_idletasks()
 
     # ---------- 语言 ----------
     def S(self, zh, en):
@@ -1262,19 +1283,10 @@ class App:
     def _set_lang_global(self):
         set_lang(self.lang)
 
-    def set_text(self, widget, zh, en):
-        self._texts.append((widget, zh, en))
-        widget.config(text=zh)
-
     def apply_lang(self):
-        for w, zh, en in self._texts:
-            try:
-                w.config(text=zh if self.lang == "zh" else en)
-            except Exception:
-                pass
+        self.invalidate()
         self.root.title(self.S("GPR 采集助手 v%s" % VERSION,
                                    "GPR Acquisition Assistant v%s" % VERSION))
-        self.btn_lang.config(text=self.S("EN", "中文"))
         if self._status_zh:
             self.var_status.set(self._status_zh if self.lang == "zh" else self._status_en)
 
@@ -1346,69 +1358,6 @@ class App:
         except Exception:
             pass
 
-    # ---------- UI ----------
-    def _build_ui(self):
-        self.root.rowconfigure(1, weight=1)
-        self.root.columnconfigure(0, weight=1)
-        self.root.geometry("1280x800")
-
-        top = ttk.Frame(self.root, padding=6)
-        top.grid(row=0, column=0, sticky="ew")
-
-        self.btn_start = ttk.Button(top, command=self.on_start, width=10)
-        self.btn_pause = ttk.Button(top, command=self.on_pause, width=10, state=tk.DISABLED)
-        self.btn_stop = ttk.Button(top, command=self.on_finish, width=10, state=tk.DISABLED)
-        self.btn_cal = ttk.Button(top, command=self.on_calibrate, width=10)
-        self.set_text(self.btn_start, "▶ 开始", "▶ Start")
-        self.set_text(self.btn_pause, "⏸ 暂停", "⏸ Pause")
-        self.set_text(self.btn_stop, "⏹ 完成", "⏹ Finish")
-        self.set_text(self.btn_cal, "■ 标定", "Calibrate")
-        for w in (self.btn_start, self.btn_pause, self.btn_stop):
-            w.pack(side=tk.LEFT, padx=3)
-        self.btn_cal.pack(side=tk.LEFT, padx=(14, 3))
-
-        self.btn_analyze = ttk.Button(top, command=self.on_analyze, width=10)
-        self.set_text(self.btn_analyze, "📊 分析", "📊 Analyze")
-        self.btn_analyze.pack(side=tk.LEFT, padx=(10, 3))
-
-        self.btn_export = ttk.Button(top, command=self.on_export, width=10)
-        self.set_text(self.btn_export, "⤓ 导出", "⤓ Export")
-        self.btn_export.pack(side=tk.LEFT, padx=(4, 3))
-
-        self.btn_check = ttk.Button(top, command=self.on_check, width=13)
-        self.set_text(self.btn_check, "🔍 检查连接", "🔍 Check")
-        self.btn_check.pack(side=tk.RIGHT, padx=(3, 6))
-
-        self.btn_dir = ttk.Button(top, command=self.toggle_encoder_dir, width=8)
-        self.set_text(self.btn_dir, "⇄ 反向", "⇄ Invert")
-        self.btn_dir.pack(side=tk.RIGHT, padx=(3, 2))
-
-        self.btn_lang = ttk.Button(top, command=self.toggle_lang, width=6)
-        self.btn_lang.pack(side=tk.RIGHT, padx=(3, 6))
-
-        ttk.Separator(top, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=10)
-        lbl = ttk.Label(top)
-        self.set_text(lbl, "保存到:", "Save to:")
-        lbl.pack(side=tk.LEFT)
-
-        self.var_dir = tk.StringVar(value=self.settings.get("last_dir") or DEFAULT_DIR)
-        self._dir_timer = None
-        self.var_dir.trace_add("write", self._on_dir_change)
-        ttk.Entry(top, textvariable=self.var_dir, width=48).pack(side=tk.LEFT, padx=4)
-        btn_browse = ttk.Button(top, command=self.pick_dir)
-        self.set_text(btn_browse, "浏览...", "Browse...")
-        btn_browse.pack(side=tk.LEFT)
-
-        self.canvas = tk.Canvas(self.root, bg="#1a1a1e", highlightthickness=0)
-        self.canvas.grid(row=1, column=0, sticky="nsew", padx=6, pady=4)
-        self._img_id = None
-        self._tk_img = None
-
-        bar = ttk.Frame(self.root, padding=(8, 4))
-        bar.grid(row=2, column=0, sticky="ew")
-        self.var_status = tk.StringVar(value="")
-        ttk.Label(bar, textvariable=self.var_status, anchor=tk.W).pack(side=tk.LEFT)
-
     def _on_dir_change(self, *args):
         """保存路径一改就记下来（防抖 400ms）"""
         if self._dir_timer:
@@ -1427,10 +1376,6 @@ class App:
             return
         self.settings["last_dir"] = d
         save_settings(self.settings)
-    def pick_dir(self):
-        d = filedialog.askdirectory(initialdir=self.var_dir.get())
-        if d:
-            self.var_dir.set(d)
 
     # ---------- 标定 ----------
     def load_calibration(self):
@@ -1471,17 +1416,23 @@ class App:
                 "dll_sha256": sha256(DLL_PATH),
                 "note": "A_cu bound to window/gain; changing either requires re-calibration",
             }
-            with open(self.CALIB_FILE, "w", encoding="utf-8") as f:
+            tmp = self.CALIB_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(d, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, self.CALIB_FILE)
             self.calib_meta = d
         except Exception as e:
-            self.status("标定结果保存失败: %s" % e, "Failed to save calibration: %s" % e)
+            raise RuntimeError(T("标定结果保存失败", "Could not save calibration") + "  " + str(e)) from e
 
     def on_calibrate(self):
-        if self.state != STATE_IDLE:
+        if self.offline or self.workers_busy:
+            return
+        if self.state != STATE_IDLE or self.job:
             messagebox.showinfo(self.S("提示", "Info"),
                                 self.S("请先完成/停止当前采集", "Finish the current run first"))
             return
+        if self.monitor.enabled and self.codes[0] not in ("reachable", "connected"):
+            return self._no_radar()
         msg_zh = ("1) 把铜板摆好：1 块在天线正下方，另外 4 块围在四边\n"
                   "2) 点确定后开始预热 %d 秒（铜板放着不用动）\n"
                   "3) 接着自动记录 %d 秒铜板反射\n\n"
@@ -1494,13 +1445,12 @@ class App:
                   "Do not move the antenna or cart during the whole process. Start?"
                   % (int(float(getattr(self, "_calib_warmup_s", 30.0))),
                      int(float(getattr(self, "_calib_record_s", 65.0)))))
-        if not messagebox.askokcancel(self.S("铜板标定（论文 6.1.2 流程）",
-                                             "Copper plate calibration (thesis 6.1.2)"),
+        if not messagebox.askokcancel(self.S("铜板标定",
+                                             "Copper plate calibration"),
                                       self.S(msg_zh, msg_en)):
             return
         self.state = STATE_CALIB
-        self.btn_start.config(state=tk.DISABLED)
-        self.btn_cal.config(state=tk.DISABLED)
+        self.invalidate()
 
         total = (float(getattr(self, "_calib_warmup_s", 30.0))
                  + float(getattr(self, "_calib_record_s", 65.0)))
@@ -1508,6 +1458,7 @@ class App:
             self._calib_dlg = CalibrationDialog(self.root, total)
         except Exception:
             self._calib_dlg = None
+            logsetup.get().exception("无法打开标定进度窗口")
         threading.Thread(target=self.calib_worker, daemon=True).start()
 
     def _cg(self, phase, frac, detail=""):
@@ -1542,6 +1493,8 @@ class App:
     def calib_worker(self):
         global PEAK_LO, PEAK_HI
         self._calib_warn = None
+        previous = (PEAK_LO, PEAK_HI, self.a_cu, self.a_cu_ch1, self.win_ch1,
+                    self.calib_stale, self.calib_meta, self.settings.copy())
         radar = None
         try:
             try:
@@ -1663,11 +1616,11 @@ class App:
                         continue
                     _arr = _np.vstack(samples[_ch])
                     _keep = _arr[:: max(1, _arr.shape[0] // 300)][:300]
-                    _p = os.path.join(cfg.BASE_DIR, "calib_plate_ch%d.bin" % _ch)
+                    _p = os.path.join(os.path.dirname(self.CALIB_FILE), "calib_plate_ch%d.bin" % _ch)
                     _keep.astype("<i2").tofile(_p)
                     logsetup.get().info("铜板波形已保存: %s (%d 道)",
                                         _p, _keep.shape[0])
-                with open(os.path.join(cfg.BASE_DIR, "calib_plate.json"), "w",
+                with open(os.path.join(os.path.dirname(self.CALIB_FILE), "calib_plate.json"), "w",
                           encoding="utf-8") as _f:
                     import json as _json
                     _json.dump({
@@ -1690,13 +1643,9 @@ class App:
             PEAK_LO, PEAK_HI = lo0, hi0
             # 必须同时写回 settings 和 cfg，否则下次启动 apply_settings 会改回旧值，
             # 导致标定被判定失效（这个坑实际踩过）
-            try:
-                cfg.PEAK_LO, cfg.PEAK_HI = PEAK_LO, PEAK_HI
-                self.settings["peak_lo"] = PEAK_LO
-                self.settings["peak_hi"] = PEAK_HI
-                save_settings(self.settings)
-            except Exception:
-                logsetup.get().warning("自动定窗写回 settings 失败", exc_info=True)
+            cfg.PEAK_LO, cfg.PEAK_HI = PEAK_LO, PEAK_HI
+            self.settings["peak_lo"] = PEAK_LO
+            self.settings["peak_hi"] = PEAK_HI
             auto_msg = " [窗 %d-%d 自动]" % (PEAK_LO, PEAK_HI)
             logsetup.get().info("标定自动定窗: %s -> (%d,%d)", old_win, PEAK_LO, PEAK_HI)
 
@@ -1741,7 +1690,17 @@ class App:
                 self.a_cu_ch1 = None
                 self.win_ch1 = None
             self.calib_stale = False
-            self.save_calibration(peaks, n_traces=getattr(self, "_calib_n0", None))
+            try:
+                if not save_settings(self.settings):
+                    raise RuntimeError(T("无法保存峰值窗口", "Cannot save peak window"))
+                self.save_calibration(peaks, n_traces=getattr(self, "_calib_n0", None))
+            except Exception:
+                (PEAK_LO, PEAK_HI, self.a_cu, self.a_cu_ch1, self.win_ch1,
+                 self.calib_stale, self.calib_meta, self.settings) = previous
+                cfg.PEAK_LO, cfg.PEAK_HI = PEAK_LO, PEAK_HI
+                if not save_settings(self.settings):
+                    logsetup.get().error("标定失败，无法回退 settings")
+                raise
             extra = ("  CH1 A_cu=%.0f" % self.a_cu_ch1) if self.a_cu_ch1 else ""
             _cn0 = n0
             if getattr(self, "_calib_warn", None):
@@ -1771,7 +1730,7 @@ class App:
             self._close_calib_dlg_ok("\n".join(_lines))
         except Exception as e:
             logsetup.get().error("标定失败: %s", e)
-            self.status("❌ 标定失败: %s" % e, "❌ Calibration failed: %s" % e)
+            self.status("标定失败: %s" % e, "Calibration failed: %s" % e)
             self._close_calib_dlg_fail(str(e))
         finally:
             try:
@@ -1780,12 +1739,17 @@ class App:
                     radar.CloseRadar()
             except Exception:
                 logsetup.get().warning("标定结束关闭雷达失败", exc_info=True)
+            if isinstance(radar, IsolatedRadarDLL):
+                try:
+                    radar.shutdown()
+                except Exception:
+                    logsetup.get().exception("回收标定驱动失败")
             self.state = STATE_IDLE
-            self.btn_start.config(state=tk.NORMAL)
-            self.btn_cal.config(state=tk.NORMAL)
 
     # ---------- 检查 ----------
     def on_check(self):
+        if self.offline or self.workers_busy or self.state != STATE_IDLE or self.job:
+            return
         zh, en = [], []
         ok_all = True
 
@@ -1814,7 +1778,7 @@ class App:
             try:
                 import subprocess
                 r = subprocess.run(["ping", "-n", "1", "-w", "1200", RADAR_IP],
-                                   capture_output=True, text=True, timeout=6)
+                                   capture_output=True, timeout=6, creationflags=subprocess.CREATE_NO_WINDOW)
                 reachable = (r.returncode == 0)
             except Exception:
                 pass
@@ -1884,9 +1848,45 @@ class App:
                             head_zh + "\n".join(zh) if self.lang == "zh" else head_en + "\n".join(en))
 
     # ---------- 采集 ----------
+    def _no_radar(self):
+        self.monitor.refresh()
+        self.status("未检测到探地雷达信号", "No radar signal detected")
+        messagebox.showwarning(
+            T("未检测到探地雷达信号", "No radar signal detected"),
+            T("请检查雷达电源、网线和电脑的网络设置。\n"
+              "连接恢复后，请重新开始。\n\n雷达地址  ",
+              "Check radar power, the network cable and network settings.\n"
+              "Try again once the connection is restored.\n\nRadar address  ") + str(RADAR_IP),
+            parent=self.root)
+
     def on_start(self):
-        if self.state != STATE_IDLE:
+        if self.offline or self.workers_busy:
             return
+        if self.state != STATE_IDLE or self.job or self._exit_requested:
+            return
+        # 复用后台网络检测，避免占用只支持单连接的雷达端口。
+        if self.codes[0] in ("offline", "error", "stalled"):
+            return self._no_radar()
+        if self.monitor.enabled and self.codes[0] not in ("reachable", "connected"):
+            self.state = STATE_CHECKING
+            self._check_until = time.monotonic() + 4
+            self.status("正在检测探地雷达…", "Checking the radar…")
+            return
+        self._begin_recording()
+
+    def _checked_start(self):
+        if self.state != STATE_CHECKING:
+            return
+        code = self.codes[0]
+        if code in ("checking", "unknown") and time.monotonic() < self._check_until:
+            return
+        self.state = STATE_IDLE
+        self.invalidate()
+        if code != "reachable":
+            return self._no_radar()
+        self._begin_recording()
+
+    def _begin_recording(self):
         base = self.var_dir.get().strip()
         if not base:
             messagebox.showwarning(self.S("提示", "Info"),
@@ -1902,13 +1902,13 @@ class App:
         while os.path.exists(out_dir):
             out_dir = os.path.join(base, "%s_%d" % (stamp, n))
             n += 1
-        os.makedirs(out_dir, exist_ok=True)
-
         # 记住保存路径（点开始时再强制存一次，确保目录不存在也能记住）
         self.settings["last_dir"] = base
         save_settings(self.settings)
 
-        self.session = Session(out_dir)
+        self._eps_count = 0
+        self._start_error = None
+        self.session = Session(out_dir, create_on_data=True)
         self.peak_q = []
         self.eps = None
         self.eps_reason_zh = self.eps_reason_en = ""
@@ -1921,96 +1921,137 @@ class App:
 
         logsetup.get().info("开始采集: %s", out_dir)
         self.state = STATE_CONNECTING
-        self.btn_start.config(state=tk.DISABLED)
-        self.btn_cal.config(state=tk.DISABLED)
-        self.btn_pause.config(state=tk.DISABLED)
-        self.btn_stop.config(state=tk.NORMAL)
-        self.status("连接雷达中 ... 最多等 40 秒", "Connecting to radar ... up to 40 s")
-
-        self.radar = RadarWorker(self.session, self._ui_error)
-        self.radar.start()
-        self.radar.post("start")
-
-        self.enc = EncoderWorker(self.session, self._ui_error, self._ui_info)
-        self.enc.start()
-
-        self.root.after(600, self._poll_ready)
+        self.status("正在连接雷达，等待首道数据…", "Connecting and waiting for the first trace…")
+        self._connect_until = time.monotonic() + 40
+        self.radar = self.enc = None
+        try:
+            self.radar = RadarWorker(self.session, self._ui_error)
+            self.radar.start()
+            self.radar.post("start")
+            self.enc = EncoderWorker(self.session, self._ui_error, self._ui_info)
+            self.enc.start()
+        except Exception as exc:
+            logsetup.get().exception("启动设备线程失败")
+            self._start_error = str(exc)
+            return self.on_finish()
+        self._ready_timer = self.root.after(80, self._poll_ready)
 
     def _poll_ready(self):
+        self._ready_timer = None
         if self.state != STATE_CONNECTING or not self.radar:
             return
         if self.radar.state == STATE_RUNNING:
             self.session.start_recording()
             self.state = STATE_RUNNING
-            self.btn_pause.config(state=tk.NORMAL)
-            self.status("采集中 —— 可以推车了（段 %d）" % self.session.segment,
-                        "Acquiring — push the cart now (segment %d)" % self.session.segment)
+            self.status("采集中，可以推车了（段 %d）" % self.session.segment,
+                        "Recording. You can move the cart now (segment %d)" % self.session.segment)
             return
-        if self.radar.state == STATE_ERROR:
-            self.state = STATE_ERROR
-            self.status("❌ 雷达启动失败: %s" % (self.radar.error or ""),
-                        "❌ Radar start failed: %s" % (self.radar.error or ""))
-            self.btn_stop.config(state=tk.NORMAL)
+        if (self.radar.state == STATE_ERROR or not self.radar.is_alive()
+                or time.monotonic() >= self._connect_until):
+            self._start_error = self.radar.error or T("连接超时", "Connection timed out")
+            self.on_finish()
             return
-        self.root.after(400, self._poll_ready)
+        self._ready_timer = self.root.after(80, self._poll_ready)
 
     def _ui_info(self, msg):
-        """非致命提示：比如编码器没插，自动进时间模式"""
-        def show():
-            now = time.time()
-            if now - self.last_ui_error > 3:
-                self.last_ui_error = now
-                self.var_status.set("ℹ️ " + msg)
-        try:
-            self.root.after(0, show)
-        except Exception:
-            pass
+        self._uiq.put(("info", msg))
+
     def _ui_error(self, msg):
         logsetup.get().error("%s", msg)
 
-        self._uiq.put(("error", "❌ " + msg))
+        self._uiq.put(("error", msg))
 
     def on_pause(self):
         if self.state == STATE_RUNNING:
             self.session.pause()
             self.state = STATE_PAUSED
-            self.btn_pause.config(text=self.S("▶ 继续", "▶ Resume"))
             self.status("已暂停（停止写盘，画面继续刷新）",
                         "Paused (no disk writes, display continues)")
         elif self.state == STATE_PAUSED:
             self.session.start_recording()
             self.state = STATE_RUNNING
-            self.btn_pause.config(text=self.S("⏸ 暂停", "⏸ Pause"))
             self.status("继续采集（段 %d）" % self.session.segment,
                         "Resumed (segment %d)" % self.session.segment)
 
     def on_finish(self):
-        if self.state in (STATE_IDLE, STATE_STOPPING):
+        if self.state in (STATE_IDLE, STATE_STOPPING, STATE_CALIB):
             return
+        if self.state == STATE_CHECKING:
+            self.state = STATE_IDLE
+            self.status("已取消检测", "Check cancelled")
+            return
+        if self._ready_timer is not None:
+            self.root.after_cancel(self._ready_timer)
+            self._ready_timer = None
         self.state = STATE_STOPPING
-        self.btn_pause.config(state=tk.DISABLED)
-        self.btn_stop.config(state=tk.DISABLED)
-        self.status("正在停止 ...", "Stopping ...")
-
-        try:
-            if self.session:
-                self.session.pause()
-        except Exception:
-            pass
-
+        self.status("正在关闭设备并保存数据…", "Closing devices and saving…")
+        if self.session:
+            self.session.pause()
+        for worker in (self.radar, self.enc):
+            if worker:
+                worker.stop_flag.set()
         if self.radar:
-            self.radar.stop_flag.set()
             self.radar.post("stop")
-            _jt = getattr(self.radar, "JOIN_TIMEOUT", 10.0)
-            self.radar.join(timeout=_jt)
-            if self.radar.is_alive():
-                logsetup.get().error("雷达线程 %.1f s 内未退出（DLL 可能阻塞）", _jt)
-                self._ui_error("radar thread did not exit within %.1f s" % _jt)
+        self._stop_warn_at = time.monotonic() + getattr(self.radar, "JOIN_TIMEOUT", 10.0)
+        self._poll_stopped()
 
-        if self.enc:
-            self.enc.stop_flag.set()
-            self.enc.join(timeout=3)
+    def _poll_stopped(self):
+        # Tk 主线程绝不 join。待两个写入者都退出后，才能收尾和允许下一次采集。
+        if self.state != STATE_STOPPING:
+            return
+        if self.workers_busy:
+            if time.monotonic() >= self._stop_warn_at:
+                self._stop_warn_at = float("inf")
+                self._ui_error("device thread did not exit promptly")
+                self.status("设备仍在释放连接，请稍候…", "Waiting for devices to disconnect…")
+            self.root.after(45, self._poll_stopped)
+            return
+        error, self._start_error = self._start_error, None
+        try:
+            if self.session and self.session.prepared:
+                self._save_finished_run()
+            else:
+                self.session = self.radar = self.enc = None
+                self.status("已取消采集，未创建项目", "Recording cancelled. No project created.")
+        except Exception as exc:
+            logsetup.get().exception("采集收尾失败")
+            error = str(exc)
+        finally:
+            self.state = STATE_IDLE
+            self.monitor.refresh()
+            if self.monitor.enabled:
+                self.codes = ("checking", "checking")
+            self.invalidate()
+        if self._exit_requested:
+            return self._close_idle()
+        if error:
+            if "No radar frames" in error or "connect timeout" in error:
+                return self._no_radar()
+            self.status("采集未正常完成", "Acquisition did not complete")
+            messagebox.showwarning(T("采集未正常完成", "Acquisition did not complete"),
+                T("请检查雷达连接和保存路径后重试。", "Check the radar connection and save location.") +
+                "\n\n" + error, parent=self.root)
 
+    def request_close(self):
+        if self.state == STATE_CALIB or self.job:
+            self.flash(T("请等待当前任务结束", "Wait for the current task to finish"))
+            return
+        self._exit_requested = True
+        if self.state == STATE_CHECKING:
+            self.on_finish()
+        if self.state == STATE_IDLE:
+            self._close_idle()
+        elif self.state != STATE_STOPPING:
+            self.on_finish()
+
+    def _close_idle(self):
+        self._closing = True
+        try:
+            self._commit_dir(force=True)
+        finally:
+            self.root.destroy()
+
+    def _save_finished_run(self):
         try:
             if self._track_fp:
                 self._track_fp.close()
@@ -2023,14 +2064,11 @@ class App:
         logsetup.get().info("采集结束: ch0=%d B, ch1=%d B",
                             _sn["bytes"][0], _sn["bytes"][1])
 
+        self.update_measurement()
         self.write_meta()
-        if not getattr(self, "_closing", False) and self._has_data():
-            self.root.after(120, self.ask_rename_project)
-        self.state = STATE_IDLE
-        self.btn_start.config(state=tk.NORMAL)
-        self.btn_cal.config(state=tk.NORMAL)
-        self.btn_pause.config(state=tk.DISABLED)
-        self.btn_pause.config(text=self.S("⏸ 暂停", "⏸ Pause"))
+        if not self._exit_requested and self._has_data():
+            run = self.session
+            self.root.after(120, lambda: self.ask_rename_project() if self.session is run else None)
 
         sn = self.radar.snapshot() if self.radar else {"written": [0, 0], "received": [0, 0]}
         enc = self.enc.snapshot() if self.enc else {"mm": 0.0}
@@ -2110,108 +2148,6 @@ class App:
             logsetup.get().error("meta.json 写入失败: %s", e)
             self._ui_error("meta.json write failed: %s" % e)
 
-    # ---------- 导出 SEG-Y ----------
-    def on_export(self):
-        if self.state != STATE_IDLE:
-            messagebox.showinfo(T("提示", "Info"),
-                                T("请先完成当前采集再导出", "Finish the current run first"))
-            return
-        folder = filedialog.askdirectory(title=T("选择要导出的采集目录",
-                                                 "Choose a folder to export"),
-                                         initialdir=self.var_dir.get())
-        if not folder:
-            return
-        try:
-            dt_field = self.settings.get("segy_dt_field")
-            try:
-                dt_field = int(dt_field) if dt_field is not None else None
-            except Exception:
-                dt_field = None
-            results = _segy.export_folder(folder, dt_field=dt_field)
-        except Exception as e:
-            logsetup.get().error("SEG-Y 导出失败: %s", e)
-            messagebox.showerror(T("导出失败", "Export failed"),
-                                 T(str(e), str(e)))
-            return
-
-        lines = []
-        for ch, path, n in results:
-            lines.append("CH%d: %s  (%d 道)" % (ch, os.path.basename(path), n))
-            logsetup.get().info("导出 SEG-Y: %s (%d 道)", path, n)
-        msg = T("已导出到采集目录：\n\n%s" % "\n".join(lines),
-                "Exported into the acquisition folder:\n\n%s" % "\n".join(lines))
-        messagebox.showinfo(T("导出完成", "Export done"), msg)
-        self.status(T("SEG-Y 导出完成（%d 个通道）" % len(results),
-                      "SEG-Y exported (%d channels)" % len(results)))
-
-    # ---------- 分析 ----------
-    @staticmethod
-    def _resolve_session_dir(folder):
-        """如果选的目录里没有 meta.json，就在子目录里找最新的一个
-
-        返回 (实际目录, 是否自动下钻)。找不到就原样返回。
-        """
-        if os.path.exists(os.path.join(folder, "meta.json")):
-            return folder, False
-        try:
-            subs = [os.path.join(folder, d) for d in os.listdir(folder)
-                    if os.path.isdir(os.path.join(folder, d))]
-        except OSError:
-            return folder, False
-        with_meta = [d for d in subs
-                     if os.path.exists(os.path.join(d, "meta.json"))]
-        if not with_meta:
-            return folder, False
-        with_meta.sort(key=lambda d: os.path.getmtime(d), reverse=True)
-        return with_meta[0], True
-
-    def on_analyze(self):
-        if self.state != STATE_IDLE:
-            messagebox.showinfo("提示", "请先完成当前采集再分析")
-            return
-        MaterialDialog(self.root, load_materials(), self._analysis_with_material)
-
-    def _analysis_with_material(self, material):
-        folder = filedialog.askdirectory(title="选择要分析的采集目录",
-                                         initialdir=self.var_dir.get())
-        if not folder:
-            return
-        folder, auto = self._resolve_session_dir(folder)
-        if auto:
-            messagebox.showinfo(
-                "自动选择会话",
-                "你选的是上层目录，已自动改用里面最新的采集中：\n\n"
-                + os.path.basename(folder))
-        try:
-            text, data = analyze_folder(folder, material)
-        except Exception as first_err:
-            # 数据集里存的是采集当时的标定；如果它失效了（例如后来重做过标定），
-            # 用当前标定重算一次
-            cal = {}
-            if self.a_cu:
-                cal["a_cu"] = self.a_cu
-                cal["window"] = [PEAK_LO, PEAK_HI]
-            if self.a_cu_ch1:
-                cal["a_cu_ch1"] = self.a_cu_ch1
-                if getattr(self, "win_ch1", None):
-                    cal["window_ch1"] = list(self.win_ch1)
-            if not cal:
-                messagebox.showerror("无法分析", str(first_err))
-                return
-            note = ("\n\n【注意】数据集自带的标定失效，已改用当前标定重算：\n"
-                    "  A_cu = %.0f   窗口 %d-%d" % (self.a_cu, PEAK_LO, PEAK_HI))
-            try:
-                text, data = analyze_folder(folder, material, cal_override=cal)
-                text = text + note
-                data["cal_override"] = True
-            except Exception as e2:
-                messagebox.showerror("无法分析", str(e2))
-                return
-        dlg = ResultDialog(self.root, text, folder)
-        if dlg.saved:
-            self.status("分析结果已保存到 output.txt",
-                        "Analysis saved to output.txt")
-
     def _has_data(self):
         """这次采集是否真的写下了数据（用于决定要不要弹重命名）"""
         if not self.session:
@@ -2225,67 +2161,10 @@ class App:
                 pass
         return False
 
-    # ---------- 完成后重命名 ----------
     def ask_rename_project(self):
-        if not self.session or getattr(self, "_closing", False):
-            return
-        cur = self.session.out_dir
-        if not os.path.isdir(cur):
-            return
-        dlg = tk.Toplevel(self.root)
-        dlg.title(T("命名这个项目", "Name this project"))
-        dlg.geometry("480x150")
-        dlg.transient(self.root)
-        dlg.grab_set()
-        ttk.Label(dlg,
-                  text=T("给刚采集的项目起个名字（留空或点跳过则保持时间名）",
-                         "Name this acquisition (leave empty or Skip to keep the timestamp)"),
-                  padding=10).pack(anchor=tk.W)
-        var = tk.StringVar(value=os.path.basename(cur))
-        e = ttk.Entry(dlg, textvariable=var, width=50)
-        e.pack(padx=12, pady=4, fill=tk.X)
-        e.focus_set()
-        e.select_range(0, tk.END)
-        res = {"ok": False}
-
-        def ok():
-            res["ok"] = True
-            dlg.destroy()
-
-        bar = ttk.Frame(dlg, padding=10)
-        bar.pack(fill=tk.X, side=tk.BOTTOM)
-        ttk.Button(bar, text=T("确定", "OK"), command=ok).pack(side=tk.RIGHT, padx=4)
-        ttk.Button(bar, text=T("跳过", "Skip"), command=dlg.destroy).pack(side=tk.RIGHT, padx=4)
-        dlg.bind("<Return>", lambda ev: ok())
-        dlg.wait_window(dlg)
-        if not res["ok"]:
-            return
-        name = re.sub(r'[\\/:*?"<>|]', "_", var.get().strip()).strip(" .")
-        if not name:
-            return
-        target = os.path.join(os.path.dirname(cur), name)
-        if os.path.abspath(target) == os.path.abspath(cur):
-            return
-        if os.path.exists(target):
-            messagebox.showwarning(T("重名", "Duplicate name"),
-                                   T("已存在同名文件夹『%s』，保持原名" % name,
-                                     "Folder '%s' already exists; keeping the old name" % name))
-            return
-        try:
-            os.rename(cur, target)
-            self.session.out_dir = target
-            self.status("已重命名为 %s" % name, "Renamed to %s" % name)
-        except Exception as ex:
-            messagebox.showerror(T("重命名失败", "Rename failed"), str(ex))
-
-    # ---------- 刷新 ----------
-    def tick(self):
-        try:
-            self.update_track()
-            self.redraw()
-        except Exception:
-            logsetup.get().exception("UI 刷新异常")
-        self.root.after(150, self.tick)
+        if self.session and self.state == STATE_IDLE and not self._closing:
+            from pathlib import Path
+            self.rename(Path(self.session.out_dir))
 
     def update_track(self):
         if not (self.session and self.radar and self.session.recording):
@@ -2312,180 +2191,6 @@ class App:
                 self._track_fp.flush()
             except Exception as e:
                 self._ui_error("track.csv write failed: %s" % e)
-
-    def redraw(self):
-        W = max(self.canvas.winfo_width(), 400)
-        H = max(self.canvas.winfo_height(), 260)
-        img = Image.new("RGB", (W, H), (26, 26, 30))
-        d = ImageDraw.Draw(img)
-        f14 = get_font(14)
-        f13 = get_font(13)
-        f12 = get_font(12)
-
-        en = self.enc.snapshot() if self.enc else None
-        sn = self.radar.snapshot() if self.radar else {"written": [0, 0], "received": [0, 0]}
-        mm = en["mm"] if en else 0.0
-
-        now = time.time()
-        if now - self._spd_t > 1.0:
-            self._spd = (mm - self._spd_mm) / 1000.0 / (now - self._spd_t)
-            self._spd_t = now
-            self._spd_mm = mm
-
-        t_rec = self.session.t_rec() if self.session else 0.0
-        enc_ok = bool(en and en.get("port_open"))
-        _paused = not (self.session and self.session.recording)
-        if _paused:
-            line1 = self.S("已暂停    已写 %d / 共收到 %d 道    距离 %.3f m    有效采集 %.1f s"
-                           % (sn["written"][0], sn["received"][0], mm / 1000.0, t_rec),
-                           "PAUSED    written %d / received %d    distance %.3f m    rec %.1f s"
-                           % (sn["written"][0], sn["received"][0], mm / 1000.0, t_rec))
-        elif enc_ok:
-            line1 = self.S("写入 %d / %d 道    距离 %.3f m    速度 %.2f m/s    有效采集 %.1f s"
-                           % (sn["written"][0], sn["received"][0], mm / 1000.0, self._spd, t_rec),
-                           "written %d / %d traces    distance %.3f m    speed %.2f m/s    rec %.1f s"
-                           % (sn["written"][0], sn["received"][0], mm / 1000.0, self._spd, t_rec))
-        else:
-            line1 = self.S("写入 %d / %d 道    距离 -- (无编码器)    有效采集 %.1f s"
-                           % (sn["written"][0], sn["received"][0], t_rec),
-                           "written %d / %d traces    distance -- (no encoder)    rec %.1f s"
-                           % (sn["written"][0], sn["received"][0], t_rec))
-        d.text((12, 8), line1, fill=(235, 235, 235), font=f14)
-
-        if en and en.get("fresh"):
-            etxt = self.S("编码器: 正常  (%d 行%s)" % (en["lines"], "" if en["bad"] == 0 else ", %d 行异常" % en["bad"]),
-                          "Encoder: OK  (%d lines%s)" % (en["lines"], "" if en["bad"] == 0 else ", %d bad" % en["bad"]))
-            ecol = (120, 220, 120)
-        elif en and en.get("port_open"):
-            etxt = self.S("编码器: 端口打开，暂无有效数据", "Encoder: port open, no valid data yet")
-            ecol = (235, 185, 90)
-        else:
-            etxt = self.S("编码器: 未连接（时间模式，不影响雷达采集）",
-                              "Encoder: not connected (time mode, radar unaffected)")
-            ecol = (235, 110, 110)
-
-        if self.a_cu:
-            if self.eps is not None:
-                ptxt = self.S("εr ≈ %.2f  (A=%.0f / A_cu=%.0f)" % (self.eps, self.amp_now, self.a_cu),
-                              "εr ≈ %.2f  (A=%.0f / A_cu=%.0f)" % (self.eps, self.amp_now, self.a_cu))
-                pcol = (120, 200, 255)
-            else:
-                ptxt = self.S("εr: %s" % (self.eps_reason_zh or "无有效值"),
-                              "εr: %s" % (self.eps_reason_en or "no valid value"))
-                pcol = (235, 185, 90)
-        else:
-            if self.calib_stale:
-                ptxt = self.S("峰值窗已改为 %d-%d，旧标定作废 —— 请重做标定" % (PEAK_LO, PEAK_HI),
-                              "Peak window changed to %d-%d — old calibration void, please redo" % (PEAK_LO, PEAK_HI))
-            else:
-                ptxt = self.S("未做铜板标定 —— 点『铜板标定』",
-                              "No calibration yet — click 'Cu Calibration'")
-            pcol = (235, 175, 95)
-
-        d.text((12, 30), etxt, fill=ecol, font=f13)
-        d.text((12, 52), ptxt, fill=pcol, font=f13)
-
-        st_map = {"idle": ("空闲", "Idle"), "connecting": ("连接中", "Connecting"),
-                  "running": ("采集中", "Recording"), "paused": ("已暂停", "Paused"),
-                  "stopping": ("停止中", "Stopping"), "error": ("错误", "Error"),
-                  "calibrating": ("标定中", "Calibrating")}
-        zh_st, en_st = st_map.get(self.state, (self.state, self.state))
-        d.text((W - 150, 8), self.S(zh_st, en_st), fill=(200, 200, 200), font=f13)
-        if self.session:
-            d.text((W - 150, 30), self.S("段 %d" % self.session.segment, "seg %d" % self.session.segment),
-                   fill=(170, 170, 170), font=f12)
-
-        left, right, top, bottom = 64, 14, 80, 46
-        pw, ph = W - left - right, H - top - bottom
-        if pw < 50 or ph < 50:
-            self._show(img)
-            return
-
-        frames_by_ch = self.radar.grab_frames() if self.radar else {}
-        if not frames_by_ch:
-            d.text((left, top + ph / 2 - 8),
-                   self.S("等待数据 —— 点『开始』", "Waiting for data — click 'Start'"),
-                   fill=(160, 160, 160), font=f14)
-            d.rectangle([left, top, left + pw, top + ph], outline=(80, 80, 80))
-            self._show(img)
-            return
-
-        # 按实际有数据的通道数分屏：1 个通道占满，2 个上下并列
-        chans = sorted(frames_by_ch.keys())
-        n_panel = max(1, len(chans))
-        gap = 8
-        panel_h = max(60, int((ph - gap * (n_panel - 1)) / n_panel))
-
-        for idx, ch in enumerate(chans):
-            y0 = top + idx * (panel_h + gap)
-            frames = frames_by_ch[ch]
-            if not frames:
-                continue
-            data = np.stack(frames[-900:])
-            step = max(1, data.shape[0] // 800)
-            data = data[::step]
-            sub = data[:, ::4].astype(np.float32)
-            # 每道去直流(axis=1)。不要用 axis=0 —— 那是按深度做背景去除，
-            # 会把水平连续的地层反射一起减掉，导致分层结构看不见。
-            sub -= sub.mean(axis=1, keepdims=True)
-            sc = np.percentile(np.abs(sub), 98) or 1
-            sub = np.clip(sub / sc, -1, 1)
-            g = ((sub + 1) * 127.5).astype(np.uint8).T
-            im = Image.fromarray(g, mode="L").convert("RGB").resize((pw, panel_h), Image.BILINEAR)
-            img.paste(im, (left, y0))
-            d.rectangle([left, y0, left + pw, y0 + panel_h], outline=(90, 90, 90))
-            # 面板标签
-            d.text((left + 6, y0 + 4), "CH%d" % ch, fill=(120, 220, 255), font=f12)
-            d.text((left + 52, y0 + 4),
-                   self.S("%d 道" % data.shape[0], "%d traces" % data.shape[0]),
-                   fill=(175, 175, 175), font=f12)
-            # 该通道是否在记录
-            d.text((left + pw - 120, y0 + 4),
-                   self.S("记录中" if self.session and self.session.recording else "",
-                          "REC" if self.session and self.session.recording else ""),
-                   fill=(120, 220, 120), font=f12)
-
-        # 横轴：有编码器就标米，否则标道号
-        written0 = sn["written"][0] if sn else 0
-        mm = en["mm"] if en else 0.0
-        use_meter = bool(en and en.get("fresh") and written0 > 0 and mm > 0)
-        n_show = max(1, min(900, len(frames_by_ch.get(0, [])) or 1))
-        if use_meter:
-            mm_per_trace = mm / float(written0)
-            start_trace = max(0, written0 - n_show)
-            for k in range(5):
-                frac = k / 4.0
-                x = left + int(pw * frac)
-                tr = start_trace + n_show * frac
-                dist_m = tr * mm_per_trace / 1000.0
-                d.line([x, top + ph + 2, x, top + ph + 8], fill=(110, 110, 110))
-                d.text((x - 16, H - 40), "%.1f" % dist_m, fill=(150, 150, 150), font=f12)
-            d.text((left, H - 26),
-                   self.S("横轴: 距离 (m)   总长 %.2f m    纵轴: 采样点" % (mm / 1000.0),
-                          "X: distance (m), total %.2f m    Y: sample" % (mm / 1000.0)),
-                   fill=(200, 200, 200), font=f12)
-        else:
-            for k in range(5):
-                frac = k / 4.0
-                x = left + int(pw * frac)
-                tr = int(n_show * frac)
-                d.line([x, top + ph + 2, x, top + ph + 8], fill=(110, 110, 110))
-                d.text((x - 12, H - 40), "%d" % tr, fill=(150, 150, 150), font=f12)
-            d.text((left, H - 26),
-                   self.S("横轴: 道号（未接编码器，无距离）    纵轴: 采样点",
-                          "X: trace index (no encoder, no distance)    Y: sample"),
-                   fill=(200, 200, 200), font=f12)
-        d.text((left + pw - 200, H - 26),
-               self.S("%d 通道并列显示" % len(chans),
-                      "%d channel(s) stacked" % len(chans)),
-               fill=(160, 160, 160), font=f12)
-
-        # εr 统一用 CH0 计算（两条通道若为不同频率，振幅不可混用）
-        if 0 in frames_by_ch and frames_by_ch[0]:
-            d0 = np.stack(frames_by_ch[0][-900:])
-            st = max(1, d0.shape[0] // 800)
-            self._update_eps(d0[::st])
-        self._show(img)
 
     def _update_eps(self, data):
         if not self.a_cu:
@@ -2521,14 +2226,6 @@ class App:
             self.eps_reason_zh = "计算异常"
             self.eps_reason_en = "compute error"
 
-    def _show(self, pil_img):
-        self._tk_img = ImageTk.PhotoImage(pil_img)
-        if self._img_id is None:
-            self._img_id = self.canvas.create_image(0, 0, anchor=tk.NW, image=self._tk_img)
-        else:
-            self.canvas.itemconfig(self._img_id, image=self._tk_img)
-
-
 
 def run_selftest():
     """不依赖硬件的自检：验证安装完整、依赖齐全、核心算法可用
@@ -2546,13 +2243,24 @@ def run_selftest():
             ok, detail = False, "%s: %s" % (type(e).__name__, e)
         checks.append((bool(ok), name, str(detail)))
 
-    chk("Python 版本", lambda: (sys.version_info >= (3, 8), platform.python_version()))
+    chk("Python 版本", lambda: (sys.version_info >= (3, 10), platform.python_version()))
     chk("64 位解释器", lambda: (sys.maxsize > 2 ** 32, str(sys.maxsize > 2 ** 32)))
 
     def dep_check():
-        import importlib.util as iu
-        missing = [m for m in ("numpy", "PIL") if iu.find_spec(m) is None]
-        return (not missing, "缺失: %s" % missing if missing else "numpy / Pillow 就绪")
+        import xlrd
+        from openpyxl import Workbook
+        from gprlib.table_analysis import analyze_table
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "selfcheck.xlsx"
+            wb = Workbook()
+            wb.active.append(["A", "A_cu"])
+            wb.active.append([10, 30])
+            wb.save(path)
+            wb.close()
+            _, result = analyze_table(path, {})
+            return (abs(result["eps_r"] - 4) < 1e-9,
+                    "numpy / Pillow / XLSX 读写 / xlrd " + xlrd.__version__)
 
     chk("核心依赖", dep_check)
 
@@ -2562,6 +2270,25 @@ def run_selftest():
                 "已安装" if iu.find_spec("serial") else "缺失（仅影响编码器）")
 
     chk("pyserial", serial_check)
+
+    def driver_process_check():
+        # 只在模拟设备上检查打包后的子进程和数据传输，不加载厂商 DLL。
+        from gprlib.simulate import ScenarioRadar
+        device = IsolatedRadarDLL(ScenarioRadar)
+        try:
+            device.LoadParams()
+            device.OpenRadar()
+            device.StartRadar()
+            data, n = device.read(0)
+            return n > 0 and len(data) == n * SCAN_BYTES, "模拟雷达 %d 道" % n
+        finally:
+            try:
+                device.StopRadar()
+                device.CloseRadar()
+            finally:
+                device.shutdown()
+
+    chk("独立驱动进程", driver_process_check)
     chk("RadarObject.dll", lambda: (os.path.exists(DLL_PATH),
                                     DLL_PATH if os.path.exists(DLL_PATH)
                                     else "未找到，见 vendor/README.md"))
@@ -2648,62 +2375,39 @@ def run_selftest():
 
 
 if __name__ == "__main__":
+    import multiprocessing
+    multiprocessing.freeze_support()
     _log = logsetup.setup()
     _log.info("版本 %s", VERSION)
 
     if "--analyze" in sys.argv:
-        # 命令行分析：gpr_viewer.exe --analyze <目录> [--channel 0]
+        from gprlib.archive import resolve_input
+        from gprlib.table_analysis import analyze_table
+        _rc = 0
         try:
-            _i = sys.argv.index("--analyze")
-            _folder = sys.argv[_i + 1]
-        except Exception:
-            _folder = ""
-        if not _folder or not os.path.isdir(_folder):
-            print("用法: --analyze <采集目录> [--channel 0|1]")
-            sys.exit(2)
-        _ch = 0
-        if "--channel" in sys.argv:
-            try:
-                _ch = int(sys.argv[sys.argv.index("--channel") + 1])
-            except Exception:
-                _ch = 0
-        _lines = ["分析: %s   通道 CH%d" % (_folder, _ch)]
-        try:
-            from gprlib import analysis as _an
-            import importlib as _il
-            _il.reload(_an)
-            _cal = None
-            _cf = os.path.join(cfg.BASE_DIR, "calibration.json")
-            if os.path.exists(_cf):
-                import json as _json
-                with open(_cf, encoding="utf-8") as _f:
-                    _c = _json.load(_f)
-                _cal = {"a_cu": _c.get("a_cu"),
-                        "window": _c.get("window"),
-                        "a_cu_ch1": _c.get("a_cu_ch1"),
-                        "window_ch1": _c.get("window_ch1")}
-            _lines.append("标定: %s" % (_cal or "无"))
-            # 走和界面完全相同的包装函数，保证命令行的验证对界面有效
-            _text, _res = analyze_folder(
-                _folder, {"name": "命令行", "_channel": _ch},
-                cal_override=_cal)
-            _lines.append(_text)
-            _lines.append("")
-            _lines.append("eps_r = %.3f" % _res["eps_r"])
+            _folder = resolve_input(sys.argv[sys.argv.index("--analyze") + 1])
+            _ch = int(sys.argv[sys.argv.index("--channel") + 1]) if "--channel" in sys.argv else 0
+            if _ch not in (0, 1):
+                raise ValueError("仅支持 --channel 0 或 1")
+            _mat = {"name": "命令行", "_channel": _ch}
+            if _folder.is_file():
+                _out, _res = analyze_table(_folder, _mat)
+            else:
+                _out, _res = analyze_folder(str(_folder), _mat)
+            if "eps_r" in _res:
+                _out += "\n\neps_r = %.3f" % _res["eps_r"]
         except Exception as _e:
-            _lines.append("失败: %s: %s" % (type(_e).__name__, _e))
-        _out = "\n".join(_lines)
-        try:
+            _out = "失败: %s: %s" % (type(_e).__name__, _e)
+            _rc = 1
+        if sys.stdout:
             sys.stdout.write(_out + "\n")
-        except Exception:
-            pass
         try:
-            with open(os.path.join(cfg.BASE_DIR, "analyze_out.txt"), "w",
-                      encoding="utf-8") as _f:
+            with open(os.path.join(cfg.BASE_DIR, "analyze_out.txt"), "w", encoding="utf-8") as _f:
                 _f.write(_out)
-        except Exception:
-            pass
-        sys.exit(0)
+        except OSError:
+            _log.exception("分析报告写入失败")
+            _rc = 1
+        sys.exit(_rc)
 
     if "--selftest" in sys.argv:
         _p, _t, _text = run_selftest()
@@ -2714,40 +2418,24 @@ if __name__ == "__main__":
         _log.info("自检结果 %d/%d", _p, _t)
         sys.exit(0 if _p == _t else 1)
 
+    if os.name == "nt":
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except (AttributeError, OSError):
+            pass
     root = tk.Tk()
     _apply_app_icon(root)
     app = App(root)
 
-    def on_close():
-        app._closing = True
-        # 尽力关闭雷达连接：留下没关的会话可能让雷达拒绝后续连接
-        try:
-            r = getattr(app, "radar", None)
-            if r is not None and r.is_alive():
-                try:
-                    r.radar.StopRadar()
-                except Exception:
-                    pass
-                try:
-                    r.radar.CloseRadar()
-                except Exception:
-                    pass
-        except Exception:
-            pass
-        try:
-            app._commit_dir(force=True)
-        except Exception:
-            pass
-        try:
-            if app.state in (STATE_RUNNING, STATE_PAUSED, STATE_CONNECTING):
-                app.on_finish()
-        except Exception:
-            pass
-        root.destroy()
+    from gprlib.windrop import bind_drop
+    app.offline = "--offline" in sys.argv
+    app.monitor.enabled = not app.offline
+    app.invalidate()
+    bind_drop(root, app.on_drop)
 
-    root.protocol("WM_DELETE_WINDOW", on_close)
+    root.protocol("WM_DELETE_WINDOW", app.request_close)
 
-    if "--auto" in sys.argv:
+    if "--auto" in sys.argv and not app.offline:
         try:
             n = float(sys.argv[sys.argv.index("--auto") + 1])
         except Exception:

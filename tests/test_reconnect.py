@@ -97,6 +97,10 @@ class TestReconnect(unittest.TestCase):
         try:
             if self.app.state != g.STATE_IDLE:
                 self.app.on_finish()
+                until = time.monotonic() + 5
+                while self.app.state == g.STATE_STOPPING and time.monotonic() < until:
+                    self.root.update()
+                    time.sleep(.01)
         except Exception:
             pass
         g.RadarDLL = self._orig
@@ -126,6 +130,10 @@ class TestReconnect(unittest.TestCase):
         out = self.app.session.out_dir
         self.pump(5.0)          # 期间会断流并触发重连
         self.app.on_finish()
+        deadline = time.monotonic() + 5
+        while self.app.state == g.STATE_STOPPING and time.monotonic() < deadline:
+            self.pump(.05)
+        self.assertEqual(self.app.state, g.STATE_IDLE)
 
         self.assertGreaterEqual(self.radar.start_count, 2,
                                 "没有触发重连（StartRadar 只调了 %d 次）"

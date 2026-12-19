@@ -92,6 +92,10 @@ class TestAcquisitionFlow(unittest.TestCase):
         try:
             if self.app.state not in (g.STATE_IDLE,):
                 self.app.on_finish()
+                until = time.monotonic() + 5
+                while self.app.state == g.STATE_STOPPING and time.monotonic() < until:
+                    self.root.update()
+                    time.sleep(.01)
         except Exception:
             pass
         g.RadarDLL = self._orig_radar
@@ -132,6 +136,7 @@ class TestAcquisitionFlow(unittest.TestCase):
         self._pump(0.6)
         out_dir = self.app.session.out_dir
         self.app.on_finish()
+        self.assertTrue(self._wait_state(g.STATE_IDLE, 5.0))
 
         # ---- 文件层面的检查 ----
         for name in ("radar_ch0.bin", "radar_ch1.bin", "radar_index.csv", "meta.json"):

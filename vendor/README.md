@@ -7,8 +7,8 @@
 | 文件 | 来源 | 说明 |
 |---|---|---|
 | `RadarObject.dll` | 雷达随机软件的安装目录 | 与雷达通信的原生库（x64） |
-| `RadarParam.ini` | 同上 | 雷达参数（轮周长、脉冲数、时窗等） |
-| `gpr_icon.ico` | 本项目图标素材 | 可选；缺失时程序用默认图标 |
+| `RadarParam.ini` | 同上 | 雷达参数与时窗 |
+| `gpr_icon.ico`、`gpr_icon.png` | 仓库自带的图标 | 打包时需要 |
 
 ## 为什么不放进仓库
 
@@ -26,7 +26,7 @@
 <当前工作目录>\vendor\RadarObject.dll
 ```
 
-打包成 exe 时，`build.ps1` 会把 `vendor\` 里的 DLL/INI/ICO 一起打进去。
+打包版优先查找程序的 `_internal` 目录。构建默认只带项目图标。若要在自用版本中包含自备的厂商文件，请给 `build.ps1` 追加 `-Dll .\vendor`。
 
 ## 参考：DLL 导出的接口
 

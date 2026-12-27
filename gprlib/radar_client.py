@@ -65,6 +65,8 @@ class PureRadarClient:
         self.ip = ip
         self.port = port
         self.spf = int(samples_per_frame)
+        if not 1 <= self.spf <= 65535:
+            raise ValueError("samples_per_frame out of range")
         self.frame_bytes = (5 + self.spf) * 2
         self.connect_timeout = connect_timeout
 
@@ -84,6 +86,16 @@ class PureRadarClient:
         return 1
 
     def OpenRadar(self):
+        # 一代连接只由一个读取线程持有。断线时不把半帧、停止信号传给下一次连接。
+        self.CloseRadar()
+        if self._rx and self._rx.is_alive():
+            self.error = "Previous receiver has not stopped"
+            return 0
+        self._stop = threading.Event()
+        self._pending = bytearray()
+        with self._lock:
+            self._scans = {1: [], 2: []}
+        self.error = None
         try:
             s = socket.create_connection((self.ip, self.port),
                                          timeout=self.connect_timeout)
@@ -138,6 +150,8 @@ class PureRadarClient:
     def CloseRadar(self):
         self._stop.set()
         self._close_sock()
+        if self._rx and self._rx is not threading.current_thread():
+            self._rx.join(timeout=0.7)
         self._connected = 0
         self._working = 0
         return 0
@@ -158,17 +172,22 @@ class PureRadarClient:
 
     def _recv_loop(self):
         s = self._sock
-        while not self._stop.is_set() and s is not None:
-            try:
-                data = s.recv(262144)
-            except socket.timeout:
-                continue
-            except Exception:
-                break
-            if not data:
-                break
-            self._feed(data)
-        self._connected = 0
+        try:
+            while not self._stop.is_set() and s is not None:
+                try:
+                    data = s.recv(262144)
+                except socket.timeout:
+                    continue
+                if not data:
+                    if not self._stop.is_set():
+                        self.error = "Radar connection closed"
+                    break
+                self._feed(data)
+        except Exception as exc:
+            if not self._stop.is_set():
+                self.error = str(exc)
+        finally:
+            self._connected = self._working = 0
 
     def _feed(self, data):
         """切帧并组装成与 DLL 一致的 4096 字节道"""
@@ -180,26 +199,25 @@ class PureRadarClient:
         buf = self._pending
         fb = self.frame_bytes
         while True:
-            j = buf.find(b"\xFF\x7F")
+            # 同步字前有两个字节。只从可完整解码的位置寻找，失败则保留前缀。
+            j = buf.find(b"\xFF\x7F", 2)
             if j < 0:
-                # 保留最后 1 字节，避免同步字被切断
-                if len(buf) > 1:
-                    del buf[:-1]
+                if len(buf) > 3:
+                    del buf[:-3]
                 return
             base = j - 2
-            if base < 0:
-                del buf[:j]
-                continue
-            if len(buf) < base + fb:
-                return                      # 数据还不够一整帧
+            if len(buf) < base + 10:
+                return
             try:
                 prev, sync, zero, ch, seq = struct.unpack_from("<5h", buf, base)
             except struct.error:
-                del buf[:base + 2]
+                del buf[:base + 1]
                 continue
             if sync != SYNC or zero != 0 or ch not in (1, 2):
-                del buf[:base + 2]
+                del buf[:base + 1]
                 continue
+            if len(buf) < base + fb:
+                return
             payload = bytes(buf[base + 10: base + fb])
             del buf[:base + fb]
             self._emit_scan(ch, seq, payload)

@@ -7,7 +7,7 @@ import re
 import sys
 
 # ---------------- 数据格式常量（设备相关，改动需重标定） ----------------
-APP_VERSION = "2.1.1"            # 与 gpr_viewer 保持一致
+APP_VERSION = "2.2.0"            # 与 gpr_viewer 保持一致
 
 SCAN_LEN = 2048                 # 每道采样点
 # 前 4 个采样不是数据：第0个恒为 32767（硬件标记），第1个恒为 0
@@ -72,16 +72,34 @@ def load_settings():
 
 
 def save_settings(d, path=None):
-    """原子写入，失败返回 False（不抛异常）"""
-    path = path or SETTINGS_FILE
+    """原子写入，失败保留上一次设置。"""
     try:
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(d, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, path)
+        atomic_json(path or SETTINGS_FILE, d)
         return True
-    except Exception:
+    except (OSError, TypeError, ValueError):
         return False
+
+
+def atomic_json(path, data, *, replace=True):
+    import tempfile
+    with tempfile.NamedTemporaryFile(dir=os.path.dirname(os.path.abspath(path)),
+                                     delete=False, mode="w", encoding="utf-8") as f:
+        tmp = f.name
+        try:
+            json.dump(data, f, ensure_ascii=False, indent=2, allow_nan=False)
+            f.flush()
+            os.fsync(f.fileno())
+            f.close()
+            if replace:
+                os.replace(tmp, path)
+            elif os.name == "nt":
+                os.rename(tmp, path)
+            else:
+                os.link(tmp, path)
+        finally:
+            f.close()
+            if os.path.exists(tmp):
+                os.unlink(tmp)
 
 
 def apply_settings(s):
@@ -160,6 +178,12 @@ def load_materials(material_dir=None):
     return out
 
 
+def _material_file(fn):
+    return (isinstance(fn, str) and fn.lower().endswith(".json")
+            and fn == os.path.basename(fn) and fn == safe_filename(fn)
+            and not fn.startswith("."))
+
+
 def save_material(obj, material_dir=None):
     """按 name 落盘；改名时删除旧文件。返回写入路径"""
     d = material_dir or MATERIAL_DIR
@@ -170,14 +194,16 @@ def save_material(obj, material_dir=None):
     old = obj.get("_file")
     payload = {k: v for k, v in obj.items() if not k.startswith("_")}
     payload["name"] = name
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
-    if old and old != fn:
+    from .archive import _validate_name
+    _validate_name(fn)
+    same = (_material_file(old) and os.path.normcase(old) == os.path.normcase(fn))
+    if not same and os.path.lexists(path):
+        raise FileExistsError("材料同名，请更换名称 / Material already exists")
+    atomic_json(path, payload, replace=same)
+    if _material_file(old) and not same:
         try:
             os.remove(os.path.join(d, old))
-        except OSError:
+        except FileNotFoundError:
             pass
     obj["_file"] = fn
     return path
@@ -186,7 +212,7 @@ def save_material(obj, material_dir=None):
 def delete_material(obj, material_dir=None):
     d = material_dir or MATERIAL_DIR
     fn = obj.get("_file")
-    if not fn:
+    if not _material_file(fn):
         return False
     try:
         os.remove(os.path.join(d, fn))
@@ -213,7 +239,7 @@ def find_ini():
     mp = getattr(sys, "_MEIPASS", None)
     if mp:
         cands.append(mp)
-    cands += [BASE_DIR, os.path.join(BASE_DIR, "vendor"), os.getcwd()]
+    cands += [BASE_DIR, os.path.join(BASE_DIR, "vendor")]
     for d in cands:
         p = os.path.join(d, "RadarParam.ini")
         if os.path.exists(p):

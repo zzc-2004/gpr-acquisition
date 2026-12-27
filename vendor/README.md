@@ -22,11 +22,9 @@
 ```
 <程序目录>\RadarObject.dll
 <程序目录>\vendor\RadarObject.dll
-<当前工作目录>\RadarObject.dll
-<当前工作目录>\vendor\RadarObject.dll
 ```
 
-打包版优先查找程序的 `_internal` 目录。构建默认只带项目图标。若要在自用版本中包含自备的厂商文件，请给 `build.ps1` 追加 `-Dll .\vendor`。
+打包版优先查找程序的 `_internal` 目录。请将同一版本的 DLL 和 INI 放在一起。公开构建不含厂商文件。若要在自用版本中包含自备的厂商文件，请给 `build.ps1` 追加 `-Dll .\vendor`。
 
 ## 参考：DLL 导出的接口
 

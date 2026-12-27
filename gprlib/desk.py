@@ -10,7 +10,7 @@ from PIL import Image, ImageDraw
 
 from . import artwork as art
 from . import config as cfg
-from . import devices, logging_setup
+from . import devices, logging_setup, preferences
 from .board import Board
 from .i18n import T
 from .projects import Projects
@@ -170,7 +170,7 @@ class Workbench(Board, Projects):
                 self.state in ("running", "paused")
                 and getattr(self.radar, "state", None) == "error"
             ):
-                self.state = "error"
+                self.on_finish()
             key = (
                 self.state,
                 self.codes,
@@ -400,12 +400,14 @@ class Workbench(Board, Projects):
                 "2. 撤走铜板，进入实时采集。看到“采集中”后再推车。编码器缺席时仍可按时间采集。\n\n"
                 "3. 在数据存储中单击文件夹查看文件，右键或 F2 可改名。外部文件拖入后会复制一份。\n\n"
                 "4. 把项目拖到左侧分析计算或数据导出。表格请使用 XLS、XLSX、XLSM、CSV 或 TSV。\n\n"
-                "5. 左上角的文件夹可切换数据目录。F5 刷新，Ctrl+F 搜索，Esc 返回上层。",
+                "5. 左上角的文件夹可切换数据目录。F5 刷新，Ctrl+F 搜索，Esc 返回上层。\n\n"
+                "6. 分析计算页可复查剖面或批量质检。异常项目请在数据存储右键检查与恢复。",
                 "1. Calibrate after changing antenna position or gain.\n\n"
                 "2. Remove the plates. Start acquisition and wait for Recording before moving.\n\n"
                 "3. Open folders in Library. Right-click or F2 to rename. Drops copy files.\n\n"
                 "4. Drag a project to Analysis or Export. Tables support XLS, XLSX, XLSM, CSV and TSV.\n\n"
-                "5. Click the sidebar folder to change location. F5 refreshes, Ctrl+F searches, Esc goes up.",
+                "5. Click the sidebar folder to change location. F5 refreshes, Ctrl+F searches, Esc goes up.\n\n"
+                "6. Use Analysis for profiles and batch QC. Right-click a survey in Library for recovery.",
             ),
             parent=self.root,
         )
@@ -606,6 +608,11 @@ class Workbench(Board, Projects):
     def diagnostics(self):
         self.heading(
             buttons=[
+                (
+                    "settings", T("设备设置","Settings"),
+                    (lambda: preferences.show(self)) if self.state == "idle" and not self.job else None,
+                    "sliders", "flat", T("设置设备地址、串口和采集后端","Set address, serial port and backend"),
+                ),
                 (
                     "detail",
                     T("详细检查", "Detailed check"),

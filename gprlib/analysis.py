@@ -26,13 +26,30 @@ def load_folder(folder, channel=0):
     except Exception as e:
         raise AnalysisError("meta.json 读取失败：%s" % e)
 
+    if not isinstance(meta, dict) or channel not in (0, 1):
+        raise AnalysisError("元数据或通道无效")
+    if meta.get("status", "legacy") not in ("legacy", "complete", "recovered") or os.path.exists(
+            os.path.join(folder, ".gpr-pending.json")):
+        raise AnalysisError("项目未完整收尾，请先在数据存储中检查与恢复 / Inspect this incomplete survey first")
+    if meta.get("dtype", "<i2") not in ("<i2", "int16", "int16_le"):
+        raise AnalysisError("数据格式不受支持 / Unsupported sample format")
+    if meta.get("status") == "recovered" or "capture_issues" in meta:
+        from .integrity import require_readable
+        require_readable(folder)
     bin_path = os.path.join(folder, "radar_ch%d.bin" % int(channel))
     if not os.path.exists(bin_path):
         raise AnalysisError("目录里没有 radar_ch%d.bin" % int(channel))
 
     scan_len = int(meta.get("scan_len") or config.SCAN_LEN)
     size = os.path.getsize(bin_path)
+    if not 8 < scan_len <= 65535 or size % (2 * scan_len):
+        raise AnalysisError("道长异常或包含残缺道，请先检查与恢复 / Incomplete trace")
     n_tr = size // (scan_len * 2)
+    for key, expected in (("scans_written", n_tr), ("bytes_written", size)):
+        values = meta.get(key)
+        if values is not None and (not isinstance(values, list) or len(values) <= channel
+                                   or values[channel] != expected):
+            raise AnalysisError("通道与记录不符 / Metadata mismatch: " + key)
     if n_tr <= 0:
         raise AnalysisError("数据文件是空的")
     # memmap：只映射不读入，几百 MB 的文件也不会撑爆内存
@@ -71,7 +88,12 @@ def detect_surface_window(traces, blank_frac=0.015,
         return fallback[0], fallback[1], {"ok": False, "reason": "没有数据"}
 
     ns = traces.shape[1]
-    env = np.abs(traces.astype(np.int32)).mean(axis=0).astype(np.float64)
+    # 分块做同一统计。常规 2048 点道长时，工作数组约 4 MiB。
+    env = np.zeros(ns, dtype=np.float64)
+    for k0 in range(0, traces.shape[0], 512):
+        tmp = traces[k0:k0 + 512].astype(np.float64 if traces.dtype.kind == "f" else np.int32)
+        env += np.abs(tmp, out=tmp).sum(axis=0, dtype=np.float64)
+    env /= traces.shape[0]
     if not np.any(env > 0):
         return fallback[0], fallback[1], {"ok": False, "reason": "全零数据"}
 
@@ -168,7 +190,7 @@ def surface_amplitude(traces, lo, hi):
 
 def rho_to_eps(rho):
     """反射系数 -> 相对介电常数（RA 法）"""
-    if rho <= 0 or rho >= 1:
+    if not np.isfinite(rho) or rho <= 0 or rho >= 1:
         raise AnalysisError("反射系数 ρ=%.3f 超出 (0,1)，标定或数据有问题" % rho)
     return ((1.0 + rho) / (1.0 - rho)) ** 2
 
@@ -214,8 +236,8 @@ def analyze_folder(folder, material, ini_path=None, peak=None, time_window_ns=No
     else:
         lo, hi, _info = detect_surface_window(traces, fallback=(config.PEAK_LO, config.PEAK_HI))
         win_src = "auto"
-    lo = max(0, min(lo, traces.shape[1] - 1))
-    hi = max(lo + 1, min(hi, traces.shape[1]))
+    if not 0 <= lo < hi <= traces.shape[1] or hi <= config.SKIP_SAMPLES:
+        raise AnalysisError("反射窗超出有效范围 / Invalid reflection window")
 
     cal = meta.get("calibration") or {}
     # 双频天线的两个通道增益不同，标定值不能混用：
@@ -225,7 +247,7 @@ def analyze_folder(folder, material, ini_path=None, peak=None, time_window_ns=No
         a_cu = float(cal.get(key)) if cal.get(key) else None
     except Exception:
         a_cu = None
-    if not a_cu:
+    if not a_cu or not np.isfinite(a_cu) or a_cu <= 0:
         if int(channel) == 0:
             raise AnalysisError("这组数据没有铜板标定值 A_cu，无法算介电常数")
         raise AnalysisError(
@@ -261,14 +283,15 @@ def analyze_folder(folder, material, ini_path=None, peak=None, time_window_ns=No
     eps_r = rho_to_eps(rho)
 
     override = material.get("eps_override")
-    if override not in (None, ""):
-        try:
+    try:
+        if override not in (None, ""):
             eps_r = float(override)
-        except (TypeError, ValueError):
-            pass
-
-    eps_s = float(material.get("eps_s") or 6.5)
-    gmm = float(material.get("Gmm") or 2.45)
+        eps_s = float(material.get("eps_s") if material.get("eps_s") not in (None, "") else 6.5)
+        gmm = float(material.get("Gmm") if material.get("Gmm") not in (None, "") else 2.45)
+    except (TypeError, ValueError) as exc:
+        raise AnalysisError("材料参数必须为数字 / Invalid material parameters") from exc
+    if not all(np.isfinite([eps_s, gmm, eps_r])) or eps_r < 1 or eps_s <= 1 or gmm <= 0:
+        raise AnalysisError("请检查材料参数 / Check εr ≥ 1, εs > 1, Gmm > 0")
 
     phi, phi_note = crim_porosity(eps_r, eps_s)
 
@@ -282,6 +305,8 @@ def analyze_folder(folder, material, ini_path=None, peak=None, time_window_ns=No
         else:
             tw = float(config.read_time_windows(
                 ini_path or config.find_ini())[int(channel)])
+    if tw <= 0 or not np.isfinite(tw):
+        raise AnalysisError("时窗必须为正数 / Invalid time window")
     depth_max = v * tw / 2.0
     mm_per_sample = v * (tw / traces.shape[1]) / 2.0 * 1000.0
 
@@ -301,7 +326,7 @@ def analyze_folder(folder, material, ini_path=None, peak=None, time_window_ns=No
         "介电常数 εr     : %.3f" % eps_r,
         "电磁波速 v      : %.4f m/ns  (%.1f cm/ns)" % (v, v * 100),
         "每采样点深度    : %.3f mm" % mm_per_sample,
-        "最大探测深度    : %.3f m" % depth_max,
+        "时窗等效深度    : %.3f m（均匀介质，未扣除时零，不代表实际探深）" % depth_max,
         "",
         "---- 材料参数 ----",
         "材料名称        : %s" % material.get("name", ""),

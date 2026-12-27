@@ -26,7 +26,7 @@ from PIL import ImageFont
 import tkinter as tk
 
 # ---------------- 核心层（可单元测试，见 gprlib/ 与 tests/） ----------------
-from gprlib import config as cfg
+from gprlib import config as cfg, integrity
 from gprlib import analysis as _analysis
 
 from gprlib import logging_setup as logsetup
@@ -203,8 +203,7 @@ def _apply_app_icon(root):
 def find_radar_dir():
     """按优先级查找 RadarObject.dll 所在目录。
 
-    顺序: PyInstaller 解包目录 -> 程序目录 -> 程序目录/vendor
-          -> 当前工作目录 -> 当前工作目录/vendor
+    顺序: PyInstaller 解包目录 -> 程序目录 -> 程序目录/vendor。忽略打开文件所在目录。
     都找不到就返回程序目录，让 CDLL 抛出带路径的明确错误。
     """
     here = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
@@ -213,9 +212,7 @@ def find_radar_dir():
     if meipass:
         cands.append(meipass)
     cands += [here,
-              os.path.join(here, "vendor"),
-              os.getcwd(),
-              os.path.join(os.getcwd(), "vendor")]
+              os.path.join(here, "vendor")]
     for d in cands:
         if os.path.exists(os.path.join(d, "RadarObject.dll")):
             return d
@@ -278,10 +275,9 @@ class _VendorRadarDLL:
         n = self.ReadRadarDatas(ctypes.cast(self._buf, ctypes.c_void_p), BUFLEN, ch)
         if not n or n <= 0:
             return None, 0
-        whole = (n // SCAN_BYTES) * SCAN_BYTES
-        if whole <= 0:
-            return None, 0
-        return bytes(self._buf[:whole]), whole // SCAN_BYTES
+        if n > BUFLEN or n % SCAN_BYTES:
+            raise RuntimeError("Invalid radar batch size (CH%d): %d bytes" % (ch, n))
+        return bytes(self._buf[:n]), n // SCAN_BYTES
 
 
 def RadarDLL():
@@ -422,9 +418,12 @@ class RadarWorker(threading.Thread):
 
             # 探测雷达实际通道数（GetScanLen 对不存在的通道返回 0）
             try:
-                self.n_channels = 2 if (self.radar.GetScanLen(1) or 0) > 0 else 1
+                other = self.radar.GetScanLen(1) or 0
             except Exception:
-                self.n_channels = 1
+                other = 0
+            if other > 0 and other != SCAN_LEN:
+                raise RuntimeError("CH1 scan_len=%d, expected %d" % (other, SCAN_LEN))
+            self.n_channels = 2 if other > 0 else 1
 
             # 不同天线/型号的每道采样点数可能不同，用错会静默解析错位
             try:
@@ -456,11 +455,13 @@ class RadarWorker(threading.Thread):
                 return
             if not self.session.prepared:
                 os.makedirs(self.session.out_dir, exist_ok=False)
-                self.session.prepared = True
-            self.f0 = open(os.path.join(self.session.out_dir, "radar_ch0.bin"), "wb")
-            self.f1 = open(os.path.join(self.session.out_dir, "radar_ch1.bin"), "wb")
+            integrity.begin_capture(self.session.out_dir, SCAN_LEN, self.n_channels, VERSION,
+                                    context=getattr(self.session, "start_context", None))
+            self.session.prepared = True
+            self.f0 = open(os.path.join(self.session.out_dir, "radar_ch0.bin"), "xb")
+            self.f1 = open(os.path.join(self.session.out_dir, "radar_ch1.bin"), "xb")
             self.idx_file = open(os.path.join(self.session.out_dir, "radar_index.csv"),
-                                 "w", newline="", encoding="utf-8")
+                                 "x", newline="", encoding="utf-8")
             self.idx_writer = csv.writer(self.idx_file)
             self.idx_writer.writerow(["channel", "batch_seq", "t_wall_s", "t_rec_s",
                                       "segment", "scans_in_batch",
@@ -516,10 +517,11 @@ class RadarWorker(threading.Thread):
 
     def _pump(self):
         got_any = False
-        for ch in (0, 1):
+        for ch in range(self.n_channels):
             if self.stop_flag.is_set():
                 return got_any
             data, scans = self.radar.read(ch)
+            integrity.check_batch(ch, data, scans, SCAN_BYTES)
             if not data:
                 continue
             got_any = True
@@ -531,8 +533,7 @@ class RadarWorker(threading.Thread):
             if self.session.recording:
                 f = self.f0 if ch == 0 else self.f1
                 try:
-                    f.write(data)
-                    f.flush()
+                    integrity.write_batch(f, data)
                 except Exception as e:
                     logsetup.get().error("写盘失败 ch%d: %s", ch, e)
                     raise RuntimeError("disk write failed (ch%d): %s" % (ch, e))
@@ -616,9 +617,14 @@ class RadarWorker(threading.Thread):
         for f in (self.f0, self.f1, self.idx_file):
             try:
                 if f:
-                    f.close()
-            except Exception:
-                # 关不上说明数据可能没落盘，必须记录
+                    try:
+                        f.flush()
+                        os.fsync(f.fileno())
+                    finally:
+                        f.close()
+            except Exception as exc:
+                self.error = self.error or ("Failed to persist radar data: %s" % exc)
+                self.state = STATE_ERROR
                 logsetup.get().error("数据文件关闭失败", exc_info=True)
         self.f0 = self.f1 = self.idx_file = None
         if self.state != STATE_ERROR:
@@ -1207,6 +1213,7 @@ from gprlib.desk import Workbench
 
 
 class App(Workbench):
+    apply_connection = staticmethod(apply_settings)
     font_scan = staticmethod(get_font)
     analyze_native = staticmethod(analyze_folder)
 
@@ -1221,6 +1228,7 @@ class App(Workbench):
         self._start_error = None
         self._ready_timer = None
         self.settings = load_settings()
+        self.lang = "en" if self.settings.get("language") == "en" else "zh"
         apply_settings(self.settings)
 
         self.state = STATE_IDLE
@@ -1307,6 +1315,9 @@ class App(Workbench):
 
     def toggle_lang(self):
         self.lang = "en" if self.lang == "zh" else "zh"
+        self.settings["language"] = self.lang
+        if not save_settings(self.settings):
+            self.flash(self.S("语言偏好未保存", "Language preference could not be saved"))
         self._set_lang_global()
         self.apply_lang()
 
@@ -1385,7 +1396,9 @@ class App(Workbench):
                 with open(self.CALIB_FILE, "r", encoding="utf-8") as f:
                     d = json.load(f)
                 win = d.get("window")
-                if win and list(win) != [PEAK_LO, PEAK_HI]:
+                if (self.settings.get("recalibrate_required")
+                        or d.get("radar_backend", cfg.RADAR_BACKEND) != cfg.RADAR_BACKEND
+                        or (win and list(win) != [PEAK_LO, PEAK_HI])):
                     self.a_cu = None
                     self.calib_meta = d
                     self.calib_stale = True
@@ -1404,6 +1417,7 @@ class App(Workbench):
                 "a_cu": self.a_cu,
                 "created": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "n_traces": int(n_traces or len(peaks)),
+                "radar_backend": cfg.RADAR_BACKEND,
                 "peaks_median": float(np.median(peaks)) if peaks else None,
                 "peaks_p10": float(np.percentile(peaks, 10)) if peaks else None,
                 "peaks_p90": float(np.percentile(peaks, 90)) if peaks else None,
@@ -1416,10 +1430,7 @@ class App(Workbench):
                 "dll_sha256": sha256(DLL_PATH),
                 "note": "A_cu bound to window/gain; changing either requires re-calibration",
             }
-            tmp = self.CALIB_FILE + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(d, f, ensure_ascii=False, indent=2)
-            os.replace(tmp, self.CALIB_FILE)
+            cfg.atomic_json(self.CALIB_FILE, d)
             self.calib_meta = d
         except Exception as e:
             raise RuntimeError(T("标定结果保存失败", "Could not save calibration") + "  " + str(e)) from e
@@ -1556,7 +1567,7 @@ class App(Workbench):
                     m = arr.reshape(-1, SCAN_LEN)
                     if el >= discard_sec and len(samples[ch]) < 1000:
                         samples[ch].append(m[::9].copy())
-                n0 = len(samples[0]) * 2
+                n0 = sum(len(batch) for batch in samples[0])
                 self._cg(self.S("记录铜板", "Recording plate"),
                          (warm_s + el) / total_s,
                          self.S("还剩 %.0f 秒   已收 CH0 %d 道" % (record_sec - el, n0),
@@ -1600,6 +1611,9 @@ class App(Workbench):
                     logsetup.get().warning("CH%d 自动定窗失败(%s)", ch, info.get("reason"))
                     lo, hi = PEAK_LO, PEAK_HI
                 amp = _analysis.surface_amplitude(alltr, lo, hi)
+                if not np.isfinite(amp) or amp <= 0:
+                    logsetup.get().warning("CH%d 无有效标定幅度", ch)
+                    continue
                 found[ch] = (int(lo), int(hi), float(amp), int(alltr.shape[0]))
                 logsetup.get().info("标定 CH%d: 窗(%d,%d) onset=%s A_cu=%.0f 道数=%d",
                                     ch, lo, hi, info.get("onset"), amp, alltr.shape[0])
@@ -1649,7 +1663,8 @@ class App(Workbench):
             auto_msg = " [窗 %d-%d 自动]" % (PEAK_LO, PEAK_HI)
             logsetup.get().info("标定自动定窗: %s -> (%d,%d)", old_win, PEAK_LO, PEAK_HI)
 
-            peaks = [a0] * 1      # 兼容旧接口
+            # 保存真实分布统计，不能用一个中位数代替全部标定道。
+            peaks = np.abs(np.vstack(samples[0])[:, lo0:hi0].astype(np.int32)).max(axis=1).tolist()
             self.a_cu = a0
             self._calib_n0 = n0
 
@@ -1668,11 +1683,12 @@ class App(Workbench):
                 logsetup.get().warning("标定可信度检查失败", exc_info=True)
 
             # CH1 明显没信号时提醒（通常是 600 MHz 天线没接或铜板不在它下方）
-            if self.a_cu_ch1 is not None and self.a_cu > 0:
+            if 1 in found and self.a_cu > 0:
+                self.a_cu_ch1 = found[1][2]
                 if self.a_cu_ch1 < 0.15 * self.a_cu:
                     _w = ("CH1 标定值明显偏小（A_cu=%.0f，只有 CH0 的 %.0f%%）。"
                           "通常是 CH1 天线没接好，或铜板没有覆盖到它的照射范围；"
-                          "CH1 分析将不可用。" % (self.a_cu_ch1,
+                          "请独立复核 CH1 标定。" % (self.a_cu_ch1,
                                                  100.0 * self.a_cu_ch1 / self.a_cu))
                     logsetup.get().warning(_w)
                     self._calib_warn = ((self._calib_warn or "") + "  " + _w).strip()
@@ -1690,6 +1706,7 @@ class App(Workbench):
                 self.a_cu_ch1 = None
                 self.win_ch1 = None
             self.calib_stale = False
+            self.settings.pop("recalibrate_required", None)
             try:
                 if not save_settings(self.settings):
                     raise RuntimeError(T("无法保存峰值窗口", "Cannot save peak window"))
@@ -1909,6 +1926,12 @@ class App(Workbench):
         self._eps_count = 0
         self._start_error = None
         self.session = Session(out_dir, create_on_data=True)
+        self.session.start_context = {
+            "time_window_ns": list(self.time_windows),
+            "calibration": {"a_cu": self.a_cu, "window": [PEAK_LO, PEAK_HI],
+                            "a_cu_ch1": self.a_cu_ch1, "window_ch1": self.win_ch1},
+        }
+        self.session.track_error = None
         self.peak_q = []
         self.eps = None
         self.eps_reason_zh = self.eps_reason_en = ""
@@ -2022,6 +2045,8 @@ class App(Workbench):
             if self.monitor.enabled:
                 self.codes = ("checking", "checking")
             self.invalidate()
+        if error:
+            self._exit_requested = False
         if self._exit_requested:
             return self._close_idle()
         if error:
@@ -2055,8 +2080,9 @@ class App(Workbench):
         try:
             if self._track_fp:
                 self._track_fp.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            self.session.track_error = str(exc)
+            logsetup.get().exception("track.csv close failed")
         self._track_fp = None
         self._track_w = None
 
@@ -2065,7 +2091,13 @@ class App(Workbench):
                             _sn["bytes"][0], _sn["bytes"][1])
 
         self.update_measurement()
-        self.write_meta()
+        state = self.write_meta()
+        if state != "complete":
+            self.status("保存了未完整项目，请在数据存储中检查与恢复", "Incomplete survey. Inspect in Library.")
+            if self.radar and self.radar.error:
+                raise RuntimeError(self.radar.error)
+            self._exit_requested = False
+            return
         if not self._exit_requested and self._has_data():
             run = self.session
             self.root.after(120, lambda: self.ask_rename_project() if self.session is run else None)
@@ -2097,6 +2129,8 @@ class App(Workbench):
                 actual_sizes.append(0)
             if actual_sizes[ch] != sn["bytes"][ch]:
                 status = "partial"
+        if getattr(self.session, "track_error", None):
+            status = "partial"
         if self.radar and self.radar.error:
             status = "error"
 
@@ -2132,6 +2166,8 @@ class App(Workbench):
                 "window_ch1": getattr(self, "win_ch1", None),
                 "file": self.CALIB_FILE,
             },
+            "radar_backend": cfg.RADAR_BACKEND,
+            "track_error": getattr(self.session, "track_error", None),
             "radar_dll": DLL_PATH,
             "radar_dll_sha256": sha256(DLL_PATH),
             "radar_ini": INI_PATH,
@@ -2139,14 +2175,7 @@ class App(Workbench):
             "radar_reconnects": (self.radar.reconnects if self.radar else 0),
             "eps_last": self.eps,
         }
-        try:
-            tmp = os.path.join(self.session.out_dir, "meta.json.tmp")
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(meta, f, ensure_ascii=False, indent=2)
-            os.replace(tmp, os.path.join(self.session.out_dir, "meta.json"))
-        except Exception as e:
-            logsetup.get().error("meta.json 写入失败: %s", e)
-            self._ui_error("meta.json write failed: %s" % e)
+        return integrity.finish_capture(self.session.out_dir, meta)
 
     def _has_data(self):
         """这次采集是否真的写下了数据（用于决定要不要弹重命名）"""
@@ -2190,7 +2219,9 @@ class App(Workbench):
                                         1 if en.get("fresh") else 0])
                 self._track_fp.flush()
             except Exception as e:
-                self._ui_error("track.csv write failed: %s" % e)
+                if not getattr(self.session, "track_error", None):
+                    self._ui_error("track.csv write failed: %s" % e)
+                self.session.track_error = str(e)
 
     def _update_eps(self, data):
         if not self.a_cu:
@@ -2380,12 +2411,17 @@ if __name__ == "__main__":
     _log = logsetup.setup()
     _log.info("版本 %s", VERSION)
 
+    from gprlib.quality import run_cli
+    _cli = run_cli(sys.argv[1:])
+    if _cli is not None:
+        sys.exit(_cli)
+
     if "--analyze" in sys.argv:
         from gprlib.archive import resolve_input
         from gprlib.table_analysis import analyze_table
         _rc = 0
         try:
-            _folder = resolve_input(sys.argv[sys.argv.index("--analyze") + 1])
+            _folder = resolve_input(os.path.abspath(sys.argv[sys.argv.index("--analyze") + 1]))
             _ch = int(sys.argv[sys.argv.index("--channel") + 1]) if "--channel" in sys.argv else 0
             if _ch not in (0, 1):
                 raise ValueError("仅支持 --channel 0 或 1")
@@ -2393,6 +2429,7 @@ if __name__ == "__main__":
             if _folder.is_file():
                 _out, _res = analyze_table(_folder, _mat)
             else:
+                integrity.require_readable(_folder)
                 _out, _res = analyze_folder(str(_folder), _mat)
             if "eps_r" in _res:
                 _out += "\n\neps_r = %.3f" % _res["eps_r"]
@@ -2426,6 +2463,13 @@ if __name__ == "__main__":
     root = tk.Tk()
     _apply_app_icon(root)
     app = App(root)
+
+    def handle_ui_error(kind, exc, traceback):
+        _log.error("UI callback error", exc_info=(kind, exc, traceback))
+        if not app._closing:
+            app.flash(T("操作未完成，请检查日志。", "Operation failed. See logs."))
+
+    root.report_callback_exception = handle_ui_error
 
     from gprlib.windrop import bind_drop
     app.offline = "--offline" in sys.argv

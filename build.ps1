@@ -1,4 +1,4 @@
-﻿# GPR 采集助手 Win64。默认不含雷达驱动；只有本机使用才传 -Dll。
+# GPR 采集助手 Win64。默认不含雷达驱动；只有本机使用才传 -Dll。
 # .\build.ps1 -Python C:\Python312\python.exe -Out .\app -Work .\build
 [CmdletBinding()]
 param(
@@ -41,9 +41,21 @@ if ($LASTEXITCODE -ne 0) { throw '请使用 64 位 Python 并安装 requirements
 # 全新工作区，保留旧版本、现场配置和正在采集的进程。
 New-Item -ItemType Directory -Path $Work | Out-Null
 $Dist = Join-Path $Work 'dist'
+$VersionFile = Join-Path $Work 'version.txt'
+$ConfigText = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'gprlib\config.py') -Raw -Encoding utf8
+if ($ConfigText -notmatch '(?m)^APP_VERSION\s*=\s*"(\d+\.\d+\.\d+)"') {throw 'APP_VERSION not found'}
+$Version = $Matches[1]
+$Quad = $Version.Replace('.',',') + ',0'
+@"
+VSVersionInfo(ffi=FixedFileInfo(filevers=($Quad),prodvers=($Quad),mask=0x3f,flags=0x0,OS=0x40004,fileType=0x1,subtype=0x0,date=(0,0)),
+kids=[StringFileInfo([StringTable('080404B0',[
+StringStruct('FileDescription','GPR Acquisition Assistant'),StringStruct('ProductName','$AppName'),
+StringStruct('FileVersion','$Version.0'),StringStruct('ProductVersion','$Version'),
+StringStruct('OriginalFilename','$AppName.exe')])]),VarFileInfo([VarStruct('Translation',[2052,1200])])])
+"@ | Set-Content -LiteralPath $VersionFile -Encoding utf8
 $BuildArgs = @(
     '-B', '-m', 'PyInstaller', '--windowed', '--onedir', '--noupx',
-    '--name', $AppName, '--icon', $Ico,
+    '--name', $AppName, '--icon', $Ico, '--version-file', $VersionFile,
     '--distpath', $Dist, '--workpath', (Join-Path $Work 'cache'), '--specpath', $Work,
     '--add-data', ($Ico + ';.'), '--add-data', ($Png + ';.'),
     '--hidden-import', 'openpyxl', '--hidden-import', 'xlrd', '--hidden-import', 'serial.tools.list_ports'
@@ -64,6 +76,9 @@ if (-not (Test-Path -LiteralPath $Exe -PathType Leaf) -or
 $Unexpected = Get-ChildItem -LiteralPath $Built -Recurse -Force -File |
     Where-Object { $_.Name -in @('RadarObject.dll', 'RadarParam.ini') }
 if ($Unexpected) { throw '发现意外收集的厂商文件，已停止输出。' }
+
+& $Python -B (Join-Path $PSScriptRoot 'tools\collect_licenses.py') --source $PSScriptRoot --internal $Internal
+if ($LASTEXITCODE -ne 0) { throw '收集许可文件失败，请检查 Python 环境和依赖。' }
 
 # 显式指定的本机驱动最后再加入，避免 PyInstaller 自动追踪厂商依赖。
 foreach ($path in $Drivers) { Copy-Item -LiteralPath $path -Destination $Internal }

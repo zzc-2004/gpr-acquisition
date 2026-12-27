@@ -1,8 +1,8 @@
 # <img src="docs/images/app_icon.png" alt="" width="36" align="absmiddle"> GPR 采集助手 / GPR Acquisition Assistant
 
-[下载 Windows 版 / Download](https://github.com/zzc-2004/gpr-acquisition/releases/download/v2.1.1/GPR-Acquisition-Assistant-v2.1.1-win64.zip)　[中文手册](docs/manual_zh.md)　[English UI](docs/images/live_en.png)　[更新记录 / Changelog](CHANGELOG.md)
+[安装程序 / Setup](https://github.com/zzc-2004/gpr-acquisition/releases/download/v2.2.0/GPR-Setup-2.2.0-x64.exe)　[免安装版 / Portable](https://github.com/zzc-2004/gpr-acquisition/releases/download/v2.2.0/GPR-Acquisition-Assistant-v2.2.0-win64.zip)　[下载与校验 / Release](https://github.com/zzc-2004/gpr-acquisition/releases/tag/v2.2.0)　[中文手册](docs/manual_zh.md)　[English UI](docs/images/live_en.png)　[更新记录 / Changelog](CHANGELOG.md)
 
-**v2.1.1**　Windows 10 / 11 x64　[MIT](LICENSE)
+**v2.2.0**　Windows 10 / 11 x64　[MIT](LICENSE)
 
 沿测线推车时，在同一个窗口查看双通道雷达剖面、测距轮里程和行进速度。采集结束后，可以直接分析项目、读取 Excel 表格，或将各通道导出为 SEG-Y。
 
@@ -14,13 +14,25 @@ Record two ground-penetrating radar channels and track distance with a survey wh
 
 All screenshots use synthetic data. The hyperbola on CH0 comes from a simulated pipe. Each channel has its own time window.
 
+## 2.2.0 · 剖面复查与交付 / Review and export
+
+![模拟的双通道剖面与单道波形 / Linked profile and trace on synthetic data](docs/images/review_220.png)
+
+在剖面上选一道，查看原始波形或导出单道 CSV。批量质检会列出需复核的测线。采集异常中断后，可把仍然完整的道恢复到新目录，原始项目保留。[设置与批处理命令](docs/upgrade_220.md) · [安装与升级](docs/installer.md)
+
+Select a trace in the profile to inspect its waveform or export a CSV. Check surveys in batches, recover complete traces into a new folder and validate SEG-Y exports against their manifest. [CLI examples](docs/upgrade_220.md)
+
 ## 无设备体验 / Try it offline
+
+**安装版 / Setup**　仅为当前用户安装，无需管理员权限。安装程序未签名。升级前退出程序，并用 `Get-FileHash .\GPR-Setup-2.2.0-x64.exe` 核对 [SHA-256](https://github.com/zzc-2004/gpr-acquisition/releases/download/v2.2.0/SHA256SUMS.txt)。The unsigned installer runs per user. Check the hash and close the application before updating. Both editions exclude vendor files.
 
 **免安装版**　解压完整的 Windows 压缩包，保留同目录下的 `_internal`。双击 `GPR采集助手.exe` 启动。在解压目录的 PowerShell 中运行 `.\GPR采集助手.exe --offline` 可关闭设备检测和采集。
 
 **Windows download**　Extract the entire archive and keep `_internal` beside the executable. Run `.\GPR采集助手.exe --offline` in PowerShell to skip hardware checks and disable acquisition. No separate Python installation is required.
 
-[下载双通道模拟数据 / Download the synthetic survey](https://github.com/zzc-2004/gpr-acquisition/releases/download/v2.1.1/GPR-v2.1.1-demo.zip)　解压后，在「分析计算」中选择 `sample` 文件夹即可复现下图。Extract the ZIP and open the sample folder in Analysis.
+[下载双通道模拟数据 / Download the synthetic survey](https://github.com/zzc-2004/gpr-acquisition/releases/download/v2.2.0/GPR-v2.2.0-demo.zip)　解压后，在「分析计算」中选择 `sample` 文件夹即可复现下图。Extract the ZIP and open the sample folder in Analysis.
+
+模拟测线每通道 600 道，未生成现场采集的批次索引。质检会给两个通道标记 REVIEW，提示人工复核批次道号。The synthetic survey has 600 traces per channel. QC flags both channels for review because the simulator omits the acquisition batch index.
 
 **源码版 / From source**　使用带 Tk 的 64 位 Python 3.10+，在项目根目录运行以下命令。测试环境使用 Python 3.12。
 
@@ -77,7 +89,7 @@ For XLS, XLSX, XLSM, CSV and TSV, label the amplitude and copper reference colum
 | `settings.json` | 中文 | English |
 |---|---|---|
 | `"radar_backend": "dll"` | 默认。自备 `RadarObject.dll` 和 `RadarParam.ini`，详见[驱动说明](vendor/README.md)。 | Default. The owner supplies the vendor library and settings file. |
-| `"radar_backend": "pure"` | 适用于本项目[协议](docs/protocol_re_notes.md)兼容的雷达，无需厂商 DLL。 | Built-in [Python client](https://github.com/zzc-2004/gpr-acquisition/blob/v2.1.1/gprlib/radar_client.py) for compatible devices. No vendor DLL required. |
+| `"radar_backend": "pure"` | 适用于本项目[协议](docs/protocol_re_notes.md)兼容的雷达，无需厂商 DLL。 | Built-in [Python client](https://github.com/zzc-2004/gpr-acquisition/blob/v2.2.0/gprlib/radar_client.py) for compatible devices. No vendor DLL required. |
 
 关闭程序后，在现有 `settings.json` 中修改该字段并重启。不同后端的振幅可能有差异，切换后应重新标定。同一台雷达只用一个程序连接。
 
@@ -99,10 +111,12 @@ python -m pip install -r requirements.txt "pyinstaller>=6,<7"
 python -m unittest discover -s tests
 ```
 
+构建会把依赖版本和许可写入 `_internal/licenses/`。两种 Windows 发行包均附带这些文件。See `_internal/licenses/versions.txt` for the bundled package versions and the same directory for license texts.
+
 ## 重要声明 / Important notice
 
-- **SEG-Y 时间轴**　保留旧版采样间隔字段。示例中的 6 和 20 是按皮秒取整的数值，旧文本头标注为 ns。导入其他软件后请用 `meta.json` 的通道时窗除以采样点数核对时间轴。[单位说明](docs/manual_zh.md#导出-seg-y)
-- **SEG-Y timing**　The legacy header labels the interval as ns, but the default numbers represent rounded picoseconds. Set the import interval from the channel’s `time_window_ns / scan_len` in nanoseconds.
+- **SEG-Y 时间轴**　整数头默认以皮秒取整。请按照文本头 C04 和批次清单 `gpr_export*.json` 中的精确间隔及原点导入。旧文件可能误标为 ns。[单位说明](docs/manual_zh.md#导出-seg-y)
+- **SEG-Y timing**　The default interval field holds rounded picoseconds by private convention. Import the exact interval and time origin from the text header and manifest. The samples retain their original spacing after trimming.
 - 本项目独立开发。介电常数、孔隙率与密度估计需通过钻芯等独立方法复核。厂商文件不在本项目许可范围内。
 - This is an independent project. Validate estimates against independent measurements such as core samples. The project license excludes vendor files.
 

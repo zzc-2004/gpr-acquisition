@@ -173,6 +173,12 @@ def _session(folder):
                 missing.append(name)
         except FileNotFoundError:
             missing.append(name)
+    if "radar_ch0.bin" in missing:
+        try:
+            if stat.S_ISREG(_mode(folder / "radar_ch1.bin")):
+                missing.remove("radar_ch0.bin")
+        except FileNotFoundError:
+            pass
     if missing:
         raise ValueError(folder.name + T(" 缺少 ", " is missing ") + ", ".join(missing))
     return folder
@@ -188,7 +194,7 @@ def _unsupported():
 
 
 def resolve_input(path):
-    """识别 CH0 采集项目或单张表；最多向下找一层，遇到多个候选请用户明确选择。"""
+    """识别至少含一个通道的采集项目或单张表；最多向下找一层，遇到多个候选请用户明确选择。"""
     path = _path(path)
     if path.is_file():
         if path.name.lower() in _SESSION:
@@ -218,8 +224,8 @@ def resolve_input(path):
     if not choices:
         raise ValueError(
             T(
-                "未找到可分析的表格，采集项目缺少 meta.json 和 radar_ch0.bin。",
-                "No supported table found. GPR project requires meta.json and radar_ch0.bin.",
+                "未找到可分析的表格，采集项目缺少 meta.json 和雷达文件 radar_ch0.bin 或 radar_ch1.bin。",
+                "No supported table found. A GPR project needs meta.json and radar_ch0.bin or radar_ch1.bin.",
             )
         )
     if len(choices) > 1:

@@ -10,7 +10,7 @@ from tkinter import filedialog, messagebox, ttk
 
 import numpy as np
 
-from . import analysis, archive, logging_setup, recycle, segy
+from . import analysis, archive, integrity, logging_setup, recycle, segy, review
 from . import artwork as art
 from . import config as cfg
 from .i18n import T
@@ -41,6 +41,7 @@ class Projects:
         self.result = {}
         self.mapping = {}
         self.issue = ""
+        self.trim = False
         self.to_export = None
         self.exported = []
         self.export_error = ""
@@ -108,6 +109,16 @@ class Projects:
                 label=T("导出 SEG-Y", "Export SEG-Y"),
                 command=lambda: self.accept_source(path, "export"),
             )
+            m.add_command(
+                label=T("剖面复查…", "Profile review…"),
+                command=lambda: review.review(self, path),
+                state="disabled" if self.job or self.state != "idle" else "normal",
+            )
+            m.add_command(
+                label=T("检查与恢复…", "Check and recover…"),
+                command=lambda: self.check_project(path),
+                state="disabled" if self.job or self.state != "idle" or self.workers_busy else "normal",
+            )
             if path.parent == self.base:
                 m.add_command(
                     label=T("重命名", "Rename"), command=lambda: self.rename(path)
@@ -130,6 +141,66 @@ class Projects:
             state="disabled" if self.job or self.state != "idle" or self.workers_busy else "normal",
         )
         m.tk_popup(X or self.root.winfo_pointerx(), Y or self.root.winfo_pointery())
+
+    def check_project(self, path):
+        """Inspect in the file worker. Require confirmation before making a copy."""
+        if self.job or self.workers_busy or self.state != "idle":
+            return self.flash(T("请先完成当前任务", "Finish the current task first"))
+        root, active = self.base, self.active
+        title = T("检查与恢复", "Check and recover")
+
+        def saved(destination, error):
+            if error:
+                return messagebox.showerror(title, error, parent=self.root)
+            self.refresh_files()
+            messagebox.showinfo(
+                title, T("恢复副本已通过逐通道校验。原文件保留在原处。\n\n",
+                         "Channel checksums verified. Original files were left in place.\n\n")
+                + str(destination), parent=self.root,
+            )
+
+        def checked(report, error):
+            if error:
+                return messagebox.showerror(title, error, parent=self.root)
+            if self.base != root or self.workers_busy or self.state != "idle":
+                return self.flash(T("请刷新后重试", "Refresh and try again"))
+            summary = [path.name, T("每道采样点 ", "Samples per trace ") + str(report["scan_len"])]
+            for channel in report["channels"]:
+                if not channel["bytes"]:
+                    continue
+                ch, n, tail = (channel[k] for k in ("channel", "traces", "tail_bytes"))
+                summary.append(f"CH{ch}   {n:,} " + T("整道", "complete traces")
+                               + (T("，尾部残留 ", ", trailing bytes ") + str(tail) if tail else ""))
+            if report["ok"]:
+                summary.append(T("文件结构检查通过。", "File structure checks passed."))
+            else:
+                summary.extend(report["issues"][:5])
+            summary.extend(report["warnings"][:3])
+            if not report["recoverable"]:
+                notify = messagebox.showinfo if report["ok"] else messagebox.showwarning
+                return notify(title, "\n".join(summary), parent=self.root)
+            prompt = T(
+                "确认采集已停止后，是否在原目录旁创建恢复副本？按各通道保留完整道，不补时序或里程。"
+                "残片、轨迹及无效索引只保留在原项目中。请复核时窗与标定后再使用。",
+                "Once acquisition has stopped, create a recovered copy beside the original? "
+                "Only whole traces and valid indices are retained. Fragments and trajectory "
+                "files remain in the original. Verify timing and calibration before use.",
+            )
+            if not messagebox.askokcancel(title, "\n".join(summary) + "\n\n" + prompt,
+                                          parent=self.root, icon="warning", default="cancel"):
+                return
+            if self.base != root or self.workers_busy:
+                return self.flash(T("请刷新后重试", "Refresh and try again"))
+            self.background(
+                T("正在创建并校验恢复副本", "Creating and verifying recovery copy"),
+                lambda: integrity.recover_capture(path, active=active, expected=report),
+                saved,
+            )
+
+        self.background(
+            T("正在核对通道文件和批次索引", "Checking survey channels and index"),
+            lambda: integrity.inspect_capture(path, active=active), checked,
+        )
 
     def delete_item(self, path):
         """先在工作线程核实目标，再由主线程明确询问，不对活动项目做移动。"""
@@ -894,12 +965,17 @@ class Projects:
             if path.is_file():
                 report, result = analyze_table(path, material, **mapping)
             else:
+                survey = integrity.require_readable(path)
                 ch = material.get("_channel", 0)
                 if not (path / f"radar_ch{ch}.bin").exists():
                     raise ValueError(T("缺少文件 ", "Missing ") + f"radar_ch{ch}.bin")
                 report, result = self.analyze_native(
                     str(path), material, cal_override=cal
                 )
+                if survey["status"] == "recovered":
+                    report = (T("恢复副本，仅含完整道，请核实时窗与标定。",
+                                "Recovered copy. Verify timing and calibration before interpretation.")
+                              + "\n" + report)
                 # 仅抽取至多 360 道作预览，沿用分析所得的峰值窗。
                 _, traces = analysis.load_folder(path, channel=ch)
                 ids = np.linspace(0, len(traces) - 1, min(360, len(traces)), dtype=int)
@@ -1112,6 +1188,14 @@ class Projects:
         self.heading(
             "",
             [
+                (
+                    "profile", T("剖面复查", "Profile"), (lambda: review.review(self)) if ready else None,
+                    "", "flat", T("联动查看 B 扫和原始单道", "Review B-scans and raw traces"),
+                ),
+                (
+                    "batchqc", T("批量质检", "Batch QC"), (lambda: review.run_batch(self)) if ready else None,
+                    "", "flat", T("对项目或上一级目录逐通道检查并另存 CSV", "Check a survey or parent and save a CSV"),
+                ),
                 (
                     "material",
                     f"{ch}   {short}" if self.source else T("材料与通道", "Parameters"),
@@ -1380,7 +1464,7 @@ class Projects:
             self.text(
                 x + w / 3,
                 y + 14,
-                T("最大探测深度  %.3f m", "Maximum depth  %.3f m") % r["depth_max_m"],
+                T("时窗等效深度  %.3f m", "Window depth  %.3f m") % r["depth_max_m"],
                 15,
                 "text",
             )
@@ -1480,6 +1564,15 @@ class Projects:
             "",
             [
                 (
+                    "verify", T("校验清单", "Verify"), self.verify_export if not self.job else None,
+                    "", "flat", T("核对所选清单中的 SEG-Y 文件", "Verify files against a saved manifest"),
+                ),
+                (
+                    "trim", T("有效点 2036", "Trim 2036") if self.trim else T("原始全道", "Full trace"),
+                    self.toggle_trim if not self.job else None, "", "normal",
+                    T("切换完整原始道或仅保留 2048 点硬件道的 [4, 2040)", "Toggle raw or samples [4,2040) on hardware traces"),
+                ),
+                (
                     "exportdir",
                     T("选择项目", "Select project"),
                     lambda: self.choose_source("export"),
@@ -1555,6 +1648,13 @@ class Projects:
                     x + w, line, f"{n:,} " + T("道", "traces"), 16, "sub", anchor="e"
                 )
                 self.line(x, line + 26, x + w, line + 26)
+            if getattr(self.exported, "manifest_path", None):
+                pos = y + 108 + 54 * len(self.exported)
+                self.text(x, pos, T("清单  ", "Manifest  ") + Path(self.exported.manifest_path).name,
+                          15, "text", maxw=w)
+                note = T("整数间隔为 ps 或指定值，精确时轴见清单。", "Integer field in ps or overridden. See manifest for timing.")
+                self.text(x, pos+24, note + "  " + "  ".join(self.exported.warnings),
+                          14, "orange" if self.exported.warnings else "sub", anchor="nw", wrap=w)
         else:
             self.text(
                 x,
@@ -1568,7 +1668,26 @@ class Projects:
                 maxw=w,
             )
 
+    def toggle_trim(self):
+        self.trim = not self.trim
+        self.exported = []
+        self.export_error = ""
+        self.invalidate()
+
+    def verify_export(self):
+        choice = filedialog.askopenfilename(parent=self.root, filetypes=[("JSON", "*.json")])
+        if not choice:
+            return
+        def done(result, error):
+            if error:
+                messagebox.showerror(T("校验失败", "Verification failed"), error, parent=self.root)
+            else:
+                messagebox.showinfo(T("校验通过", "Verified"),
+                    T("导出文件与清单一致。", "Exported files match the manifest."), parent=self.root)
+        self.background(T("校验导出文件", "Checking files"), lambda: segy.verify_manifest(choice), done)
+
     def export_files(self):
+        trim = self.trim
         path = self.to_export
         field = self.settings.get("segy_dt_field")
 
@@ -1580,8 +1699,9 @@ class Projects:
                         "Select a project containing meta.json",
                     )
                 )
+            integrity.require_readable(path)
             return segy.export_folder(
-                str(path), dt_field=int(field) if field is not None else None
+                str(path), dt_field=int(field) if field is not None else None, trim=trim
             )
 
         def finish(results, err):
